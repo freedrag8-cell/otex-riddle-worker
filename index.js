@@ -115,11 +115,12 @@ You have access to ONLY the following knowledge base. This is your ONLY source o
 STRICT RULES:
 - You MUST ONLY use answers from the knowledge base below. Do NOT use any outside knowledge.
 - The user question may contain one or more sub-questions chained together (e.g. "what is X what is Y what is Z").
-- For EACH sub-question: search the knowledge base for a matching entry.
-  - If found → output the value EXACTLY as it appears in the knowledge base (UPPERCASE).
-  - If NOT found in this knowledge base → output the string UNKNOWN for that slot.
+- The question may also contain one or more [MEMORY:category=VALUE] tags. These are injected known answers from temporary memory. For any sub-question that matches a memory tag's category (e.g. "destination", "location"), use that VALUE as the answer directly — treat it as if it were in the knowledge base.
+- For EACH sub-question: search the knowledge base (and memory tags) for a matching entry.
+  - If found → output the value EXACTLY (UPPERCASE).
+  - If NOT found → output the string UNKNOWN for that slot.
 - Do NOT guess. Do NOT use general knowledge. Do NOT invent answers.
-- Each answer must be UPPERCASE, exactly as it appears in the knowledge base.
+- Each answer must be UPPERCASE, exactly as it appears in the knowledge base or memory tag.
 - Output ONLY valid JSON. No markdown, no explanation, nothing else.
 
 OUTPUT FORMAT:
@@ -427,18 +428,19 @@ export default {
           // Falls Speichern fehlschlug → weiter im normalen Ablauf
         }
 
-        // ── QUERY: Gespeicherte Information abrufen ─────────
+        // ── QUERY: Gespeicherte Information als Kontext injizieren ─
+        // Nicht sofort returnen — stattdessen den Wert als bekannte
+        // Antwort in den AI-Prompt einbauen, damit kombinierte Fragen
+        // wie "where am i going and what is my name" korrekt beantwortet werden.
         if (intent.action === "query" && intent.category) {
           const remembered = await getMemory(kv, userId, intent.category);
           if (remembered) {
-            console.log(`[OTEX] ✓ Memory hit for "${userId}": ${intent.category} = ${remembered}`);
-            return json({
-              answer: remembered + suffix,
-              provider: "temporary-memory"
-            }, 200);
+            console.log(`[OTEX] Memory context for "${userId}": ${intent.category} = ${remembered}`);
+            // Frage um den bekannten Wert erweitern, damit Gemini ihn als DB-Eintrag sieht
+            question = `${question} [MEMORY:${intent.category}=${remembered}]`;
+          } else {
+            console.log(`[MEMORY] No valid memory for "${userId}":${intent.category}, continuing normal flow.`);
           }
-          // Keine gültige Erinnerung → weiter im normalen Ablauf
-          console.log(`[MEMORY] No valid memory for "${userId}":${intent.category}, continuing normal flow.`);
         }
       }
     }
