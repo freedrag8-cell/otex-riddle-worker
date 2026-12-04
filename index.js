@@ -115,12 +115,11 @@ You have access to ONLY the following knowledge base. This is your ONLY source o
 STRICT RULES:
 - You MUST ONLY use answers from the knowledge base below. Do NOT use any outside knowledge.
 - The user question may contain one or more sub-questions chained together (e.g. "what is X what is Y what is Z").
-- The question may also contain one or more [MEMORY:category=VALUE] tags. These are injected known answers from temporary memory. For any sub-question that matches a memory tag's category (e.g. "destination", "location"), use that VALUE as the answer directly — treat it as if it were in the knowledge base.
-- For EACH sub-question: search the knowledge base (and memory tags) for a matching entry.
-  - If found → output the value EXACTLY (UPPERCASE).
-  - If NOT found → output the string UNKNOWN for that slot.
+- For EACH sub-question: search the knowledge base for a matching entry.
+  - If found → output the value EXACTLY as it appears in the knowledge base (UPPERCASE).
+  - If NOT found in this knowledge base → output the string UNKNOWN for that slot.
 - Do NOT guess. Do NOT use general knowledge. Do NOT invent answers.
-- Each answer must be UPPERCASE, exactly as it appears in the knowledge base or memory tag.
+- Each answer must be UPPERCASE, exactly as it appears in the knowledge base.
 - Output ONLY valid JSON. No markdown, no explanation, nothing else.
 
 OUTPUT FORMAT:
@@ -398,6 +397,9 @@ export default {
 
     console.log(`[OTEX] User: "${userId}" | Question: "${question}"${suffix ? ` (suffix: +${suffix})` : ""}`);
 
+    // Wird gesetzt wenn eine Erinnerung gefunden wird → vorne an Antwort anhängen
+    let memoryPrefix = "";
+
     // ── Schritt 0: Temporärer Speicher (vor allem anderen) ────
     const kv = env.TEMP_MEMORY || null;
     if (!kv) {
@@ -428,16 +430,12 @@ export default {
           // Falls Speichern fehlschlug → weiter im normalen Ablauf
         }
 
-        // ── QUERY: Gespeicherte Information als Kontext injizieren ─
-        // Nicht sofort returnen — stattdessen den Wert als bekannte
-        // Antwort in den AI-Prompt einbauen, damit kombinierte Fragen
-        // wie "where am i going and what is my name" korrekt beantwortet werden.
+        // ── QUERY: Erinnerung in Variable merken ───────────
         if (intent.action === "query" && intent.category) {
           const remembered = await getMemory(kv, userId, intent.category);
           if (remembered) {
-            console.log(`[OTEX] Memory context for "${userId}": ${intent.category} = ${remembered}`);
-            // Frage um den bekannten Wert erweitern, damit Gemini ihn als DB-Eintrag sieht
-            question = `${question} [MEMORY:${intent.category}=${remembered}]`;
+            console.log(`[OTEX] Memory found for "${userId}": ${intent.category} = ${remembered}`);
+            memoryPrefix = remembered;
           } else {
             console.log(`[MEMORY] No valid memory for "${userId}":${intent.category}, continuing normal flow.`);
           }
@@ -448,13 +446,21 @@ export default {
     // ── Schritt 1: Exakter DB-Lookup ──────────────────────────
     const dbAnswer = await exactLookup(question);
     if (dbAnswer) {
-      console.log(`[OTEX] ✓ Exact DB hit: "${dbAnswer}"`);
-      return json({ answer: dbAnswer + suffix, provider: "database" }, 200);
+      const combined = memoryPrefix ? memoryPrefix + dbAnswer : dbAnswer;
+      console.log(`[OTEX] ✓ Exact DB hit: "${combined}"`);
+      return json({
+        answer: combined + suffix,
+        provider: memoryPrefix ? "temporary-memory+database" : "database"
+      }, 200);
     }
 
     // ── Schritt 2: AI fragen ──────────────────────────────────
     try {
       const result = await askAI(question, env);
+      if (memoryPrefix) {
+        result.answer = memoryPrefix + result.answer;
+        result.provider = "temporary-memory+" + result.provider;
+      }
       result.answer = result.answer + suffix;
       console.log(`[OTEX] ✓ Final: "${result.answer}" via ${result.provider}`);
       return json({ answer: result.answer, provider: result.provider }, 200);
@@ -464,6 +470,12 @@ export default {
       // ── Unknown Logger ────────────────────────────────────
       if (env.GITHUB_TOKEN) {
         ctx.waitUntil(logUnknown(question, env.GITHUB_TOKEN));
+      }
+
+      // Falls Memory vorhanden aber AI fehlschlug → Memory allein zurückgeben
+      if (memoryPrefix) {
+        console.log(`[OTEX] AI failed but memory available, returning memory only.`);
+        return json({ answer: memoryPrefix + suffix, provider: "temporary-memory" }, 200);
       }
 
       return json({ error: "All providers failed", detail: String(err) }, 502);
