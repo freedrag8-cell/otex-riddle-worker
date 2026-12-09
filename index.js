@@ -1,6 +1,7 @@
 // OTEX Riddle AI Worker — Cloudflare Worker (ES Module)
 // 1 vollständige DB — Gemini 1 (Haupt) + Gemini 2 (Backup) + Unknown Logger
-// + Temporärer KI-Speicher (24h, Cloudflare KV: TEMP_MEMORY)
+// + Temporärer KI-Speicher (2h, Cloudflare KV: TEMP_MEMORY)
+// Gespeicherte Infos werden als Zusatz-Einträge direkt in den AI-Prompt eingefügt.
 
 const REPO_BASE = "https://raw.githubusercontent.com/freedrag8-cell/otex-riddle-worker/refs/heads/main";
 const DATABASE_URL = `${REPO_BASE}/db.txt`;
@@ -11,23 +12,40 @@ const GITHUB_REPO = "otex-riddle-worker";
 const GITHUB_FILE = "unknown.txt";
 const GITHUB_BRANCH = "main";
 
-// ── DB Cache ──────────────────────────────────────────────────
+// ── Modelle ───────────────────────────────────────────────────
+const GEMINI_MODEL_MAIN   = "gemini-3.5-flash-lite";  // Gemini 1: schnell, wenig Tokens (+ Speicher-Erkennung)
+const GEMINI_MODEL_BACKUP = "gemini-3.6-flash";       // Gemini 2: stärkeres Modell, springt ein wenn Gemini 1 ausfällt
+
+// ── Memory TTL ────────────────────────────────────────────────
+const MEMORY_TTL_SECONDS = 60 * 60 * 2; // 2 Stunden
+const MEMORY_TTL_MS      = MEMORY_TTL_SECONDS * 1000;
+const MEMORY_CATEGORY    = "location";  // alles (Ort, Gerät, Ziel) landet hier → neuer Wert überschreibt alten
+
+// ── DB Cache (5 Minuten, danach wird db.txt neu geladen) ──────
+const DB_CACHE_MS = 5 * 60 * 1000;
 let dbCache = null;
 
 async function loadDB() {
-  if (dbCache) return dbCache;
+  if (dbCache && Date.now() - dbCache.loadedAt < DB_CACHE_MS) return dbCache;
   const resp = await fetch(DATABASE_URL);
-  if (!resp.ok) throw new Error(`DB fetch failed: ${resp.status}`);
+  if (!resp.ok) {
+    if (dbCache) return dbCache; // alte Version besser als nichts
+    throw new Error(`DB fetch failed: ${resp.status}`);
+  }
   const text = await resp.text();
   const map = new Map();
+  const entries = [];
   for (const line of text.split("\n")) {
     const eq = line.indexOf("=");
     if (eq === -1) continue;
     const key = line.slice(0, eq).trim().toLowerCase();
     const val = line.slice(eq + 1).trim().toUpperCase();
-    if (key && val) map.set(key, val);
+    if (key && val) {
+      map.set(key, val);
+      entries.push({ nkey: normalizeQ(key), val });
+    }
   }
-  dbCache = { text, map };
+  dbCache = { text, map, entries, loadedAt: Date.now() };
   return dbCache;
 }
 
@@ -41,6 +59,70 @@ async function exactLookup(question) {
     console.error(`[OTEX] exactLookup error: ${e}`);
   }
   return null;
+}
+
+// ── Fuzzy Search (Tippfehler) ─────────────────────────────────
+// Normalisiert: Kleinbuchstaben, ohne Apostrophe/Satzzeichen, einfache Leerzeichen
+function normalizeQ(s) {
+  return String(s)
+    .toLowerCase()
+    .replace(/['’`]/g, "")
+    .replace(/[^a-z0-9äöüß\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// Levenshtein-Distanz mit frühem Abbruch, wenn maxDist überschritten wird
+function levenshtein(a, b, maxDist) {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (cur[j] < rowMin) rowMin = cur[j];
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+// Findet den ähnlichsten DB-Eintrag (max. ~15% Abweichung, nur bei eindeutigem Sieger)
+async function fuzzyLookup(question) {
+  try {
+    const entry = await loadDB();
+    const q = normalizeQ(question);
+    if (!q) return null;
+    const allowFuzzy = q.length >= 8; // sehr kurze Fragen nur exakt (zu riskant)
+
+    const candidates = [];
+    for (const e of entry.entries) {
+      const maxLen = Math.max(q.length, e.nkey.length);
+      const maxDist = allowFuzzy ? Math.floor(maxLen * 0.15) : 0;
+      const d = levenshtein(q, e.nkey, maxDist);
+      if (d <= maxDist) candidates.push({ d, val: e.val, key: e.nkey });
+    }
+    if (!candidates.length) return null;
+
+    candidates.sort((x, y) => x.d - y.d);
+    const best = candidates[0];
+    // Gleich guter Treffer mit ANDEREM Ergebnis → unklar, lieber die AI fragen
+    const rival = candidates.find(c => c.val !== best.val);
+    if (rival && rival.d - best.d < 1) {
+      console.log(`[FUZZY] Ambiguous for "${q}": "${best.key}" vs "${rival.key}"`);
+      return null;
+    }
+
+    console.log(`[FUZZY] ✓ "${q}" ≈ "${best.key}" (distance ${best.d}) → ${best.val}`);
+    return best.val;
+  } catch (e) {
+    console.error(`[FUZZY] error: ${e}`);
+    return null;
+  }
 }
 
 // ── GitHub Unknown Logger ─────────────────────────────────────
@@ -107,10 +189,31 @@ async function logUnknown(question, token) {
   }
 }
 
+// ── Memory → Zusatz-Einträge für die Knowledge Base ───────────
+function memoryPhrasings(value) {
+  return [
+    `where am i = ${value}`,
+    `where am i going = ${value}`,
+    `where are you = ${value}`,
+    `where is sammy = ${value}`,
+    `where is sammy going = ${value}`,
+    `where is he = ${value}`,
+    `what is my location = ${value}`,
+    `what is sammys location = ${value}`,
+  ];
+}
+
+function buildMemoryFacts(memories) {
+  if (!memories.length) return "";
+  const lines = [];
+  for (const m of memories) lines.push(...memoryPhrasings(m.value));
+  return "\n" + lines.join("\n");
+}
+
 // ── System Prompt ─────────────────────────────────────────────
-function buildPrompt(dbText) {
+function buildPrompt(dbText, memoryFacts) {
   return `You are a lookup tool for the Roblox game "Steal a Brainrot".
-You have access to ONLY the following knowledge base. This is your ONLY source of truth.
+You have access to ONLY the following knowledge base. It consists of a MAIN DATABASE and, if present, a LIVE DATABASE. These are your ONLY sources of truth.
 
 STRICT RULES:
 - You MUST ONLY use answers from the knowledge base below. Do NOT use any outside knowledge.
@@ -118,6 +221,7 @@ STRICT RULES:
 - For EACH sub-question: search the knowledge base for a matching entry.
   - If found → output the value EXACTLY as it appears in the knowledge base (UPPERCASE).
   - If NOT found in this knowledge base → output the string UNKNOWN for that slot.
+- The user question may contain typos or spelling mistakes (e.g. "waht is my favuzorite brainrot"). Match entries by meaning despite typos. If no entry matches even after ignoring typos, output UNKNOWN.
 - Do NOT guess. Do NOT use general knowledge. Do NOT invent answers.
 - Each answer must be UPPERCASE, exactly as it appears in the knowledge base.
 - Output ONLY valid JSON. No markdown, no explanation, nothing else.
@@ -136,53 +240,89 @@ Question: "what is my name what is my favourite brainrot"
 (knowledge base has "what is my name = SAMMY" but NOT "what is my favourite brainrot")
 Response: {"answers":["SAMMY","UNKNOWN"]}
 
-KNOWLEDGE BASE — your ONLY source:
-${dbText}`;
+Question: "waht is my favuzorite brainrot waht is my nam"
+(knowledge base has "what is my favourite brainrot = TRALALELO TRALALA" and "what is my name = SAMMY")
+Response: {"answers":["TRALALELO TRALALA","SAMMY"]}
+
+Question: "where am i what is my name"
+(knowledge base has "where am i = BRAZIL" and "what is my name = SAMMY")
+Response: {"answers":["BRAZIL","SAMMY"]}
+
+MAIN DATABASE — permanent facts:
+${dbText}
+${memoryFacts ? `
+LIVE DATABASE — temporary facts, valid right now. If the MAIN DATABASE and the LIVE DATABASE both contain the same question, the LIVE DATABASE wins:
+${memoryFacts.trim()}` : ""}`;
 }
 
-// ── Temporärer Speicher: Gemini-Prompt für Erkennung ──────────
-const MEMORY_SYSTEM_PROMPT = `You are a memory extraction and query assistant.
+// ── Memory System Prompt (nur zum Erkennen von STORE) ─────────
+const MEMORY_SYSTEM_PROMPT = `You are a memory extraction assistant for a chat bot.
 
-Your job is to analyze a user message and decide ONE of two things:
+Your job: analyze a message and decide if it contains a personal temporary fact worth storing, or if it is asking about a previously stored fact.
 
-1. STORE: The message contains a clear, temporary personal fact (e.g. a destination, location, activity).
-2. QUERY: The message is asking about a previously stored temporary fact.
-3. NONE: The message is neither.
+OUTPUT ONLY valid JSON. No explanation. No markdown. Nothing else.
+
+=== STORE examples ===
+"sry if i'm typing slow i'm on my laptop"           → {"action":"store","category":"location","value":"LAPTOP"}
+"guys i'm going to the airport"                     → {"action":"store","category":"location","value":"AIRPORT"}
+"guys today i'm in brazil"                          → {"action":"store","category":"location","value":"BRAZIL"}
+"i'm going to brazil"                               → {"action":"store","category":"location","value":"BRAZIL"}
+"I will visit London tomorrow"                      → {"action":"store","category":"location","value":"LONDON"}
+"i'm at school rn"                                  → {"action":"store","category":"location","value":"SCHOOL"}
+"just got home"                                     → {"action":"store","category":"location","value":"HOME"}
+"i'm on my phone"                                   → {"action":"store","category":"location","value":"PHONE"}
+"heading to the gym"                                → {"action":"store","category":"location","value":"GYM"}
+"i'm on vacation in paris"                          → {"action":"store","category":"location","value":"PARIS"}
+"i'm on my pc now"                                  → {"action":"store","category":"location","value":"PC"}
+"i'm at work"                                       → {"action":"store","category":"location","value":"WORK"}
+"im in the car"                                     → {"action":"store","category":"location","value":"CAR"}
+
+=== QUERY examples ===
+"where is sammy?"                                   → {"action":"query","category":"location"}
+"where am i going?"                                 → {"action":"query","category":"location"}
+"where am i what is my name and my age"             → {"action":"query","category":"location"}
+
+=== NONE examples ===
+"what is tralalelo tralala"                         → {"action":"none"}
+"hello how are you"                                 → {"action":"none"}
+"what is 2+2"                                       → {"action":"none"}
 
 RULES:
-- Only store short, concrete, temporary facts. Good examples:
-    "I'm going to the airport." → store AIRPORT
-    "I will visit London tomorrow." → store LONDON
-    "I'm staying at my friend's house." → store FRIENDS_HOUSE
-    "I'm going to school." → store SCHOOL
-    "My destination is Paris." → store PARIS
-- Do NOT store general questions, greetings, game questions, or anything abstract.
-- Do NOT store API keys, passwords, or personal data.
-- For STORE: extract the most important short keyword/phrase, uppercase, underscores for spaces.
-- For QUERY: only return QUERY if the user is clearly asking about a previously stated temporary location, destination, or activity.
-- Good query examples:
-    "Where is Sammy going?" → QUERY
-    "Where am I going?" → QUERY
-    "What's my destination?" → QUERY
-    "Where will I be?" → QUERY
-- Output ONLY valid JSON. No explanation. No markdown.
+- STORE: the message STATES where someone is, where they are going, or what device they are on. It is a statement, not a question.
+- QUERY: the message ASKS where someone is or where they went (even if it also contains other questions).
+- NONE: everything else (game questions, greetings, math, etc.)
+- value must be ONE short word or phrase, UPPERCASE, underscores for spaces (e.g. LAPTOP, AIRPORT, BRAZIL, NEW_YORK)
+- Output ONLY the JSON object.`;
 
-OUTPUT FORMAT for STORE:
-{"action":"store","category":"destination","value":"AIRPORT"}
+// ── Gemini URL Builder ────────────────────────────────────────
+function geminiUrl(model, apiKey) {
+  return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+}
 
-OUTPUT FORMAT for QUERY:
-{"action":"query","category":"destination"}
+// Nachdenken so weit wie möglich reduzieren (Standard "medium" ist der Hauptgrund für lange Wartezeiten).
+// Stufen: minimal (am schnellsten) < low < medium (Standard, langsam) < high.
+// Das Backup-Modell (Flash) probiert erst "minimal", dann "low". Flash-Lite denkt von sich aus schon minimal.
+function thinkingLevelsFor(model) {
+  if (model === GEMINI_MODEL_BACKUP && model !== GEMINI_MODEL_MAIN) return ["minimal", "low"];
+  return [];
+}
 
-OUTPUT FORMAT for neither:
-{"action":"none"}`;
+// Nur wenn die Nachricht wie eine Aussage über Sammy klingt, lohnt sich der extra Gemini-Aufruf zum Speichern.
+// Riddle-Fragen ("what is…", "where am i…") überspringen ihn komplett → eine Wartezeit weniger.
+function looksLikeStatement(q) {
+  const s = q.toLowerCase().trim();
+  if (s.endsWith("?")) return false;
+  if (/^(what|where|who|whom|whose|which|when|why|how|is|are|do|does|did|can|could|will|would)\b/.test(s)) return false;
+  return /\b(i['’]?m|im|i am|i will|gonna|going|heading|headed|on my|on the|at my|at the|at home|at school|at work|in the|in a|just got|visiting|visit|staying|traveling|travelling)\b/.test(s);
+}
 
 // ── Gemini: Speicher-Absicht erkennen ─────────────────────────
 async function detectMemoryIntent(question, apiKey, label) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`;
+  const url = geminiUrl(GEMINI_MODEL_MAIN, apiKey);
   const body = JSON.stringify({
     system_instruction: { parts: [{ text: MEMORY_SYSTEM_PROMPT }] },
     contents: [{ role: "user", parts: [{ text: question }] }],
-    generationConfig: { temperature: 0, maxOutputTokens: 128 },
+    generationConfig: { temperature: 0, maxOutputTokens: 64 },
   });
 
   const resp = await fetch(url, {
@@ -192,7 +332,8 @@ async function detectMemoryIntent(question, apiKey, label) {
   });
 
   if (!resp.ok) {
-    console.error(`[MEMORY-DETECT][${label}] HTTP ${resp.status}`);
+    const err = await resp.text();
+    console.error(`[MEMORY-DETECT][${label}] HTTP ${resp.status}: ${err.slice(0, 200)}`);
     return null;
   }
 
@@ -217,14 +358,9 @@ async function storeMemory(kv, userId, category, value) {
   try {
     const key = `mem:${userId}:${category}`;
     const now = Date.now();
-    const entry = {
-      value,
-      createdAt: now,
-      expiresAt: now + 86400 * 1000, // 24h in ms
-    };
-    // KV TTL: 86400 Sekunden
-    await kv.put(key, JSON.stringify(entry), { expirationTtl: 86400 });
-    console.log(`[MEMORY] ✓ Stored "${key}" = "${value}" (expires in 24h)`);
+    const entry = { value, createdAt: now, expiresAt: now + MEMORY_TTL_MS };
+    await kv.put(key, JSON.stringify(entry), { expirationTtl: MEMORY_TTL_SECONDS });
+    console.log(`[MEMORY] ✓ Stored "${key}" = "${value}" (expires in 2h)`);
     return true;
   } catch (e) {
     console.error(`[MEMORY] storeMemory error: ${e}`);
@@ -232,32 +368,28 @@ async function storeMemory(kv, userId, category, value) {
   }
 }
 
-// ── KV: Erinnerung abrufen ────────────────────────────────────
-async function getMemory(kv, userId, category) {
-  if (!kv) {
-    console.warn("[MEMORY] KV binding missing, cannot read.");
-    return null;
-  }
+// ── KV: alle gültigen Erinnerungen eines Users holen ──────────
+async function getAllMemories(kv, userId) {
+  if (!kv) return [];
   try {
-    const key = `mem:${userId}:${category}`;
-    const raw = await kv.get(key);
-    if (!raw) return null;
-
-    const entry = JSON.parse(raw);
-    const now = Date.now();
-
-    // Doppelte Ablaufprüfung (zusätzlich zur KV-TTL)
-    if (!entry.expiresAt || now > entry.expiresAt) {
-      console.log(`[MEMORY] "${key}" expired, deleting.`);
-      await kv.delete(key).catch(() => {});
-      return null;
+    const prefix = `mem:${userId}:`;
+    const list = await kv.list({ prefix });
+    const out = [];
+    for (const k of list.keys) {
+      const raw = await kv.get(k.name);
+      if (!raw) continue;
+      const entry = JSON.parse(raw);
+      if (!entry.expiresAt || Date.now() > entry.expiresAt) {
+        await kv.delete(k.name).catch(() => {});
+        continue;
+      }
+      out.push({ category: k.name.slice(prefix.length), value: entry.value });
     }
-
-    console.log(`[MEMORY] ✓ Hit "${key}" = "${entry.value}"`);
-    return entry.value;
+    if (out.length) console.log(`[MEMORY] ✓ Active for "${userId}": ${out.map(m => `${m.category}=${m.value}`).join(", ")}`);
+    return out;
   } catch (e) {
-    console.error(`[MEMORY] getMemory error: ${e}`);
-    return null;
+    console.error(`[MEMORY] getAllMemories error: ${e}`);
+    return [];
   }
 }
 
@@ -277,20 +409,32 @@ function extractJSON(raw) {
 }
 
 // ── Einzelnen Gemini anfragen ─────────────────────────────────
-async function askGemini(question, prompt, apiKey, label) {
-  console.log(`[${label}] Sending request…`);
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`;
-  const body = JSON.stringify({
-    system_instruction: { parts: [{ text: prompt }] },
-    contents: [{ role: "user", parts: [{ text: question }] }],
-    generationConfig: { temperature: 0, maxOutputTokens: 256 },
-  });
-
-  const resp = await fetch(url, {
+async function askGemini(question, prompt, apiKey, label, model) {
+  console.log(`[${label}] Sending request… (model: ${model})`);
+  const t0 = Date.now();
+  const url = geminiUrl(model, apiKey);
+  const post = (level) => fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body,
+    body: JSON.stringify({
+      system_instruction: { parts: [{ text: prompt }] },
+      contents: [{ role: "user", parts: [{ text: question }] }],
+      generationConfig: {
+        temperature: 0,
+        maxOutputTokens: 512,
+        ...(level ? { thinkingConfig: { thinkingLevel: level } } : {}),
+      },
+    }),
   });
+
+  // Lehnt das Modell eine Stufe ab (HTTP 400) → nächste Stufe, zuletzt ganz ohne thinkingConfig
+  let resp;
+  for (const level of [...thinkingLevelsFor(model), null]) {
+    resp = await post(level);
+    if (resp.status !== 400) break;
+    console.warn(`[${label}] HTTP 400 with thinkingLevel=${level ?? "none"} — trying next option`);
+  }
+  console.log(`[${label}] ⏱ ${Date.now() - t0}ms (HTTP ${resp.status})`);
 
   if (!resp.ok) {
     const err = await resp.text();
@@ -333,9 +477,9 @@ async function askGemini(question, prompt, apiKey, label) {
 }
 
 // ── AI fragen (Gemini 1 → Gemini 2 als Backup) ───────────────
-async function askAI(question, env) {
+async function askAI(question, env, memoryFacts) {
   const dbEntry = await loadDB();
-  const prompt = buildPrompt(dbEntry.text);
+  const prompt = buildPrompt(dbEntry.text, memoryFacts);
 
   const hasGemini1 = !!env.GEMINI_KEY  && env.GEMINI_KEY.length  > 5;
   const hasGemini2 = !!env.GEMINI_KEY2 && env.GEMINI_KEY2.length > 5;
@@ -344,17 +488,17 @@ async function askAI(question, env) {
 
   if (hasGemini1) {
     try {
-      return await askGemini(question, prompt, env.GEMINI_KEY, "GEMINI-1");
+      return await askGemini(question, prompt, env.GEMINI_KEY, "GEMINI-1", GEMINI_MODEL_MAIN);
     } catch (err) {
       console.warn(`[GEMINI-1] Failed: ${err.message} — trying Gemini 2 backup`);
       if (!hasGemini2) throw err;
     }
   }
 
-  return await askGemini(question, prompt, env.GEMINI_KEY2, "GEMINI-2");
+  return await askGemini(question, prompt, env.GEMINI_KEY2, "GEMINI-2", GEMINI_MODEL_BACKUP);
 }
 
-// ── Verfügbaren Gemini-Key holen (für Memory-Erkennung) ───────
+// ── Verfügbaren Gemini-Key holen ──────────────────────────────
 function getAnyGeminiKey(env) {
   if (env.GEMINI_KEY  && env.GEMINI_KEY.length  > 5) return { key: env.GEMINI_KEY,  label: "GEMINI-1" };
   if (env.GEMINI_KEY2 && env.GEMINI_KEY2.length > 5) return { key: env.GEMINI_KEY2, label: "GEMINI-2" };
@@ -382,12 +526,10 @@ export default {
     let question = typeof body.question === "string" ? body.question.trim() : "";
     if (!question) return json({ error: "No question provided" }, 400);
 
-    // userId: aus Request oder Default "sammy"
     const userId = (typeof body.userId === "string" && body.userId.trim())
       ? body.userId.trim().toLowerCase()
       : "sammy";
 
-    // +Zahl am Ende erkennen und abspalten (z.B. "+24")
     let suffix = "";
     const suffixMatch = question.match(/\s*\+(\d+)\s*$/);
     if (suffixMatch) {
@@ -397,85 +539,74 @@ export default {
 
     console.log(`[OTEX] User: "${userId}" | Question: "${question}"${suffix ? ` (suffix: +${suffix})` : ""}`);
 
-    // Wird gesetzt wenn eine Erinnerung gefunden wird → vorne an Antwort anhängen
-    let memoryPrefix = "";
-
-    // ── Schritt 0: Temporärer Speicher (vor allem anderen) ────
     const kv = env.TEMP_MEMORY || null;
-    if (!kv) {
-      console.warn("[MEMORY] TEMP_MEMORY KV binding not found. Memory features disabled.");
-    }
+    if (!kv) console.warn("[MEMORY] TEMP_MEMORY KV binding not found. Memory features disabled.");
 
+    // ── Schritt 0: Speichern, falls Sammy etwas über sich sagt ──
     const geminiKeyInfo = getAnyGeminiKey(env);
-
-    if (geminiKeyInfo) {
-      let intent = null;
+    let intent = null;
+    if (geminiKeyInfo && kv && looksLikeStatement(question)) {
       try {
         intent = await detectMemoryIntent(question, geminiKeyInfo.key, geminiKeyInfo.label);
       } catch (e) {
         console.error(`[MEMORY] Intent detection failed: ${e}`);
       }
 
-      if (intent) {
-        // ── STORE: Temporäre Information speichern ──────────
-        if (intent.action === "store" && intent.category && intent.value) {
-          const stored = await storeMemory(kv, userId, intent.category, String(intent.value).toUpperCase());
-          if (stored) {
-            console.log(`[OTEX] ✓ Memory stored for "${userId}": ${intent.category} = ${intent.value}`);
-            return json({
-              answer: String(intent.value).toUpperCase(),
-              provider: "temporary-memory-stored"
-            }, 200);
-          }
-          // Falls Speichern fehlschlug → weiter im normalen Ablauf
-        }
-
-        // ── QUERY: Erinnerung in Variable merken ───────────
-        if (intent.action === "query" && intent.category) {
-          const remembered = await getMemory(kv, userId, intent.category);
-          if (remembered) {
-            console.log(`[OTEX] Memory found for "${userId}": ${intent.category} = ${remembered}`);
-            memoryPrefix = remembered;
-          } else {
-            console.log(`[MEMORY] No valid memory for "${userId}":${intent.category}, continuing normal flow.`);
-          }
+      if (intent && intent.action === "store" && intent.value) {
+        const value = String(intent.value).toUpperCase();
+        const stored = await storeMemory(kv, userId, MEMORY_CATEGORY, value);
+        if (stored) {
+          return json({ answer: value, provider: "temporary-memory-stored" }, 200);
         }
       }
     }
 
-    // ── Schritt 1: Exakter DB-Lookup ──────────────────────────
+    // ── Schritt 1: Aktive Erinnerungen laden ──────────────────
+    const memories = await getAllMemories(kv, userId);
+    const memoryFacts = buildMemoryFacts(memories);
+
+    // Exakter Treffer auf eine Memory-Frage (z.B. "where am i")
+    if (memories.length) {
+      const q = question.toLowerCase().trim();
+      for (const m of memories) {
+        const hit = memoryPhrasings(m.value).find(p => p.startsWith(q + " = "));
+        if (hit) {
+          console.log(`[OTEX] ✓ Exact memory hit: "${m.value}"`);
+          return json({ answer: m.value + suffix, provider: "temporary-memory" }, 200);
+        }
+      }
+    }
+
+    // ── Schritt 2: Exakter DB-Lookup ──────────────────────────
     const dbAnswer = await exactLookup(question);
     if (dbAnswer) {
-      const combined = memoryPrefix ? memoryPrefix + dbAnswer : dbAnswer;
-      console.log(`[OTEX] ✓ Exact DB hit: "${combined}"`);
-      return json({
-        answer: combined + suffix,
-        provider: memoryPrefix ? "temporary-memory+database" : "database"
-      }, 200);
+      console.log(`[OTEX] ✓ Exact DB hit: "${dbAnswer}"`);
+      return json({ answer: dbAnswer + suffix, provider: "database" }, 200);
     }
 
-    // ── Schritt 2: AI fragen ──────────────────────────────────
+    // ── Schritt 2b: Fuzzy-Lookup (leichte Tippfehler) ─────────
+    const fuzzyAnswer = await fuzzyLookup(question);
+    if (fuzzyAnswer) {
+      return json({ answer: fuzzyAnswer + suffix, provider: "database-fuzzy" }, 200);
+    }
+
+    // ── Schritt 3: AI fragen (Memory steckt im Prompt) ────────
     try {
-      const result = await askAI(question, env);
-      if (memoryPrefix) {
-        result.answer = memoryPrefix + result.answer;
-        result.provider = "temporary-memory+" + result.provider;
-      }
+      const result = await askAI(question, env, memoryFacts);
+      if (memories.length) result.provider = "memory+" + result.provider;
       result.answer = result.answer + suffix;
       console.log(`[OTEX] ✓ Final: "${result.answer}" via ${result.provider}`);
       return json({ answer: result.answer, provider: result.provider }, 200);
     } catch (err) {
       console.error(`[OTEX] All providers failed: ${err}`);
 
-      // ── Unknown Logger ────────────────────────────────────
       if (env.GITHUB_TOKEN) {
         ctx.waitUntil(logUnknown(question, env.GITHUB_TOKEN));
       }
 
-      // Falls Memory vorhanden aber AI fehlschlug → Memory allein zurückgeben
-      if (memoryPrefix) {
-        console.log(`[OTEX] AI failed but memory available, returning memory only.`);
-        return json({ answer: memoryPrefix + suffix, provider: "temporary-memory" }, 200);
+      // Frage war eindeutig nach dem Ort, AI ist ausgefallen → Memory allein
+      if (intent && intent.action === "query" && memories.length) {
+        return json({ answer: memories[0].value + suffix, provider: "temporary-memory" }, 200);
       }
 
       return json({ error: "All providers failed", detail: String(err) }, 502);
