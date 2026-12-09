@@ -449,6 +449,8 @@ async function askGemini(question, prompt, apiKey, label, model) {
     throw new Error(`${label}: empty response`);
   }
 
+  const usage = data?.usageMetadata || {};
+  console.log(`[${label}] tokens: prompt=${usage.promptTokenCount ?? "?"} cached=${usage.cachedContentTokenCount ?? 0} thoughts=${usage.thoughtsTokenCount ?? 0}`);
   console.log(`[${label}] Raw: "${raw.trim()}"`);
 
   const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
@@ -468,7 +470,9 @@ async function askGemini(question, prompt, apiKey, label, model) {
   const finalSlots = slots.filter(s => s !== "UNKNOWN");
   if (finalSlots.length === 0) {
     console.warn(`[${label}] All slots UNKNOWN`);
-    throw new Error(`${label}: no answer found`);
+    const noAnswerErr = new Error(`${label}: no answer found`);
+    noAnswerErr.noAnswer = true;
+    throw noAnswerErr;
   }
 
   const answer = finalSlots.join("");
@@ -481,28 +485,58 @@ async function askAI(question, env, memoryFacts) {
   const dbEntry = await loadDB();
   const prompt = buildPrompt(dbEntry.text, memoryFacts);
 
-  const hasGemini1 = !!env.GEMINI_KEY  && env.GEMINI_KEY.length  > 5;
-  const hasGemini2 = !!env.GEMINI_KEY2 && env.GEMINI_KEY2.length > 5;
+  const slots = getGeminiSlots(env);
+  if (!slots.length) throw new Error("No AI provider configured");
 
-  if (!hasGemini1 && !hasGemini2) throw new Error("No AI provider configured");
-
-  if (hasGemini1) {
+  let lastErr = null;
+  let skipFast = false; // true, wenn ein schnelles Modell klar "weiß ich nicht" gesagt hat
+  for (const slot of orderedSlots(slots)) {
+    if (skipFast && slot.model === GEMINI_MODEL_MAIN) continue;
     try {
-      return await askGemini(question, prompt, env.GEMINI_KEY, "GEMINI-1", GEMINI_MODEL_MAIN);
+      return await askGemini(question, prompt, slot.key, slot.label, slot.model);
     } catch (err) {
-      console.warn(`[GEMINI-1] Failed: ${err.message} — trying Gemini 2 backup`);
-      if (!hasGemini2) throw err;
+      lastErr = err;
+      if (err.noAnswer) {
+        // Kein Key-Problem: die anderen schnellen Modelle würden dasselbe sagen → direkt zum starken Modell
+        skipFast = true;
+      } else if (/HTTP (429|403)/.test(err.message)) {
+        // Limit erreicht oder Key gesperrt → diesen Key kurz überspringen
+        keyCooldown.set(slot.label, Date.now() + KEY_COOLDOWN_MS);
+      }
+      console.warn(`[${slot.label}] Failed: ${err.message} — trying next`);
     }
   }
-
-  return await askGemini(question, prompt, env.GEMINI_KEY2, "GEMINI-2", GEMINI_MODEL_BACKUP);
+  throw lastErr;
 }
 
-// ── Verfügbaren Gemini-Key holen ──────────────────────────────
-function getAnyGeminiKey(env) {
-  if (env.GEMINI_KEY  && env.GEMINI_KEY.length  > 5) return { key: env.GEMINI_KEY,  label: "GEMINI-1" };
-  if (env.GEMINI_KEY2 && env.GEMINI_KEY2.length > 5) return { key: env.GEMINI_KEY2, label: "GEMINI-2" };
-  return null;
+// ── Gemini 1–2: Keys und Modelle ──────────────────────────────
+// Gemini 1 = schnelles Modell (GEMINI_MODEL_MAIN), Gemini 2 = stärkeres Modell als Backup (GEMINI_MODEL_BACKUP)
+// Secrets in Cloudflare: GEMINI_KEY, GEMINI_KEY2
+const GEMINI_KEY_NAMES = ["GEMINI_KEY", "GEMINI_KEY2"];
+
+function getGeminiSlots(env) {
+  const slots = [];
+  GEMINI_KEY_NAMES.forEach((name, i) => {
+    const key = env[name];
+    if (key && key.length > 5) {
+      slots.push({
+        key,
+        label: `GEMINI-${i + 1}`,
+        model: i === 0 ? GEMINI_MODEL_MAIN : GEMINI_MODEL_BACKUP,
+      });
+    }
+  });
+  return slots;
+}
+
+// Keys, die gerade ein Limit (429) oder eine Sperre (403) gemeldet haben, werden 60 s übersprungen
+const KEY_COOLDOWN_MS = 60 * 1000;
+const keyCooldown = new Map(); // label → Zeitstempel (ms), bis wann übersprungen wird
+
+function orderedSlots(slots) {
+  const now = Date.now();
+  const ready = slots.filter(s => (keyCooldown.get(s.label) || 0) <= now);
+  return ready.length ? ready : slots; // wenn alle pausieren → trotzdem alle probieren
 }
 
 // ── Main Handler ──────────────────────────────────────────────
@@ -543,13 +577,17 @@ export default {
     if (!kv) console.warn("[MEMORY] TEMP_MEMORY KV binding not found. Memory features disabled.");
 
     // ── Schritt 0: Speichern, falls Sammy etwas über sich sagt ──
-    const geminiKeyInfo = getAnyGeminiKey(env);
+    const slots = getGeminiSlots(env);
     let intent = null;
-    if (geminiKeyInfo && kv && looksLikeStatement(question)) {
-      try {
-        intent = await detectMemoryIntent(question, geminiKeyInfo.key, geminiKeyInfo.label);
-      } catch (e) {
-        console.error(`[MEMORY] Intent detection failed: ${e}`);
+    if (slots.length && kv && looksLikeStatement(question)) {
+      // Höchstens 2 Keys probieren, damit eine Aussage nicht ewig dauert
+      for (const slot of orderedSlots(slots).slice(0, 2)) {
+        try {
+          intent = await detectMemoryIntent(question, slot.key, slot.label);
+          if (intent) break;
+        } catch (e) {
+          console.error(`[MEMORY] Intent detection failed (${slot.label}): ${e}`);
+        }
       }
 
       if (intent && intent.action === "store" && intent.value) {
