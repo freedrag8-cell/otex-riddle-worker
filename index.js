@@ -1,6 +1,8 @@
+
 // OTEX Riddle AI Worker — Cloudflare Worker (ES Module)
-// Gemini 1 (Riddle primary) + Gemini 2 (Riddle backup)
-// Separate Gemini Observer + TEMP_MEMORY KV. Unknown logger semantics unchanged.
+// Single-answer Riddle AI: Gemini 1 primary + Gemini 2 backup
+// Separate Gemini Observer + TEMP_MEMORY KV.
+// Multiple-answer generation completely removed.
 
 const REPO_BASE = "https://raw.githubusercontent.com/freedrag8-cell/otex-riddle-worker/refs/heads/main";
 const DATABASE_URL = `${REPO_BASE}/db.txt`;
@@ -9,9 +11,6 @@ const GITHUB_REPO = "otex-riddle-worker";
 const GITHUB_FILE = "unknown.txt";
 const GITHUB_BRANCH = "main";
 
-const MAX_ALTERNATIVES = 8;
-const MAX_DB_RELATED = 3;
-const MIN_NAME_LEN = 4;
 const AI_TIMEOUT_MS = 20000;
 const OBSERVER_MODEL = "gemini-3.5-flash-lite";
 const OBSERVER_MEMORY_KEY = "sammy_live_facts_v1";
@@ -22,34 +21,25 @@ let dbCache = null;
 
 async function loadDB() {
   if (dbCache) return dbCache;
+
   const resp = await fetch(DATABASE_URL);
   if (!resp.ok) throw new Error(`DB fetch failed: ${resp.status}`);
+
   const text = await resp.text();
   const map = new Map();
-  const values = new Set();
 
   for (const line of text.split("\n")) {
     const eq = line.indexOf("=");
     if (eq === -1) continue;
+
     const key = line.slice(0, eq).trim().toLowerCase();
     const val = line.slice(eq + 1).trim().toUpperCase();
-    if (key && val) {
-      map.set(key, val);
-      values.add(val);
-    }
+
+    if (key && val) map.set(key, val);
   }
 
-  dbCache = { text, map, values };
+  dbCache = { text, map };
   return dbCache;
-}
-
-async function getDbValues() {
-  try {
-    return (await loadDB()).values;
-  } catch (e) {
-    console.error(`[OTEX] getDbValues error: ${e}`);
-    return new Set();
-  }
 }
 
 async function exactLookup(question) {
@@ -62,249 +52,12 @@ async function exactLookup(question) {
   }
 }
 
-// ── Multiple-answer helpers ───────────────────────────────────
+// ── Single-answer response ────────────────────────────────────
 
-const NUM_UNITS = { K: 3, M: 6, B: 9, T: 12 };
-const UNIT_WORDS = {
-  THOUSAND: "K",
-  MILLION: "M",
-  BILLION: "B",
-  TRILLION: "T"
-};
-
-const stripLeadingZeros = s => s.replace(/^0+(?=\d)/, "");
-
-function parseNumber(raw) {
-  if (typeof raw !== "string") return null;
-
-  let s = raw.trim().toUpperCase();
-  s = s.replace(
-    /\s*(THOUSAND|MILLION|BILLION|TRILLION)$/,
-    (_, w) => UNIT_WORDS[w]
-  );
-  s = s.replace(/\s+/g, "");
-
-  let m = s.match(/^(\d+)(?:[.,](\d+))?([KMBT])$/);
-
-  if (m) {
-    const exp = NUM_UNITS[m[3]];
-    const intPart = stripLeadingZeros(m[1]);
-    const frac = (m[2] || "").replace(/0+$/, "");
-
-    if (frac.length > exp) return null;
-
-    const digits = stripLeadingZeros(
-      intPart + frac + "0".repeat(exp - frac.length)
-    );
-
-    return digits === "0"
-      ? null
-      : {
-          digits,
-          compact: `${intPart}${frac ? "." + frac : ""}${m[3]}`
-        };
-  }
-
-  if (/^\d{1,3}([.,]\d{3})+$/.test(s)) {
-    const digits = stripLeadingZeros(s.replace(/[.,]/g, ""));
-    return digits === "0" ? null : { digits, compact: null };
-  }
-
-  if (/^\d+$/.test(s)) {
-    const digits = stripLeadingZeros(s);
-    return digits === "0" ? null : { digits, compact: null };
-  }
-
-  return null;
-}
-
-function formatCompact(digits) {
-  for (const [unit, exp] of [
-    ["T", 12],
-    ["B", 9],
-    ["M", 6],
-    ["K", 3]
-  ]) {
-    if (digits.length > exp) {
-      const intPart = digits.slice(0, digits.length - exp);
-      const frac = digits.slice(digits.length - exp).replace(/0+$/, "");
-
-      if (frac.length <= 2) {
-        return `${intPart}${frac ? "." + frac : ""}${unit}`;
-      }
-    }
-  }
-
-  return null;
-}
-
-function numberVariants(answer) {
-  const info = parseNumber(answer);
-  if (!info) return [];
-
-  const out = [];
-
-  if (info.compact) out.push(info.compact);
-  out.push(info.digits);
-
-  if (info.digits.length >= 5) {
-    const compact = formatCompact(info.digits);
-    if (compact) out.push(compact);
-  }
-
-  return out;
-}
-
-function textFormatVariants(answer) {
-  if (parseNumber(answer)) return [];
-
-  const out = [];
-  const joined = answer.replace(/[\s\-_]+/g, "");
-
-  if (joined.length >= 2 && joined !== answer) {
-    out.push(joined);
-  }
-
-  if (/[-_]/.test(answer)) {
-    const spaced = answer
-      .replace(/[-_]+/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-
-    if (spaced && spaced !== answer) out.push(spaced);
-  }
-
-  return out;
-}
-
-const normalizeName = s => s.replace(/[\s\-_]+/g, "");
-
-function relatedDbNames(answer, dbValues) {
-  if (
-    !dbValues?.size ||
-    answer.length < MIN_NAME_LEN ||
-    !/[A-Z]/.test(answer) ||
-    parseNumber(answer)
-  ) {
-    return [];
-  }
-
-  const normAnswer = normalizeName(answer);
-  if (normAnswer.length < MIN_NAME_LEN) return [];
-
-  const hits = [];
-
-  for (const v of dbValues) {
-    if (v === answer || parseNumber(v)) continue;
-
-    const normV = normalizeName(v);
-    if (normV.length < MIN_NAME_LEN) continue;
-
-    const [shortS, longS] =
-      normV.length < normAnswer.length
-        ? [normV, normAnswer]
-        : [normAnswer, normV];
-
-    if (longS.startsWith(shortS) || longS.endsWith(shortS)) {
-      hits.push(v);
-    }
-  }
-
-  hits.sort(
-    (a, b) => Math.abs(a.length - answer.length) - Math.abs(b.length - answer.length)
-  );
-
-  return hits.slice(0, MAX_DB_RELATED);
-}
-
-function generateVariants(answer, dbValues) {
-  const list = [];
-  const seen = new Set([answer]);
-
-  const add = (value, kind, basis) => {
-    if (value && !seen.has(value)) {
-      seen.add(value);
-      list.push({ value, kind, basis });
-    }
-  };
-
-  for (const v of numberVariants(answer)) {
-    add(v, "number-format", "Gleicher Zahlenwert, anderes Format");
-  }
-
-  for (const v of textFormatVariants(answer)) {
-    add(v, "text-format", "Gleiche Antwort, andere Schreibweise");
-  }
-
-  for (const v of relatedDbNames(answer, dbValues)) {
-    add(v, "db-related", "Verwandter Eintrag aus der Datenbank");
-  }
-
-  return list;
-}
-
-function buildAlternatives(slots, dbValues) {
-  const primary = slots.join("");
-  const perSlot = slots.map(s => generateVariants(s, dbValues));
-  const out = [];
-  const seen = new Set([primary]);
-
-  const maxRank = Math.max(0, ...perSlot.map(a => a.length));
-
-  for (
-    let rank = 0;
-    rank < maxRank && out.length < MAX_ALTERNATIVES;
-    rank++
-  ) {
-    for (
-      let i = 0;
-      i < slots.length && out.length < MAX_ALTERNATIVES;
-      i++
-    ) {
-      const alt = perSlot[i][rank];
-      if (!alt) continue;
-
-      const combo = slots.slice();
-      combo[i] = alt.value;
-
-      const value = combo.join("");
-
-      if (!seen.has(value)) {
-        seen.add(value);
-        out.push({
-          value,
-          kind: alt.kind,
-          basis: alt.basis
-        });
-      }
-    }
-  }
-
-  return out;
-}
-
-function buildResponse(result, suffix, dbValues) {
-  const parts =
-    Array.isArray(result.parts) && result.parts.length
-      ? result.parts
-      : [result.answer];
-
-  const primary = result.answer + suffix;
-
-  const alternatives = dbValues
-    ? buildAlternatives(parts, dbValues).map(a => ({
-        value: a.value + suffix,
-        kind: a.kind,
-        basis: a.basis,
-        verified: false
-      }))
-    : [];
-
+function buildResponse(result, suffix = "") {
   const response = {
-    answer: primary,
-    provider: result.provider,
-    answers: [primary, ...alternatives.map(a => a.value)],
-    alternatives
+    answer: result.answer + suffix,
+    provider: result.provider
   };
 
   if (Array.isArray(result.failures) && result.failures.length) {
@@ -550,16 +303,21 @@ function buildPrompt(dbText, observerFacts = {}) {
 
   return `You are a lookup tool for the Roblox game "Steal a Brainrot".
 You have access to the DATABASE and the LIVE SAMMY FACTS below.
+
 STRICT RULES:
+- Return EXACTLY ONE answer.
+- Do NOT return multiple answers, alternatives, variations, lists, or suggestions.
 - Use the database as the source of truth for game/database questions. Do NOT use outside knowledge.
 - Use LIVE SAMMY FACTS only for questions about Sammy's explicitly stated current/personal context (for example device, location, destination, or what he is watching).
-- Do not invent, infer, or guess facts. If neither source contains an answer, output UNKNOWN.
-- The question may contain multiple sub-questions chained together. Return one answer per sub-question, in the same order.
-- If a sub-question asks for Sammy's name and no name is in the live facts, use SAMMY only if the question itself clearly identifies Sammy as the person being asked about.
-- Output ONLY valid JSON.
-OUTPUT FORMAT: {"answers":["ANSWER1","UNKNOWN","ANSWER3"]}
+- Do not invent, infer, or guess facts.
+- If the answer is not present in the database or live facts, output UNKNOWN.
+- If the question asks for a combined answer, combine the relevant facts into one answer.
+- Output ONLY valid JSON in this exact format: {"answer":"ANSWER"}.
+- Never output an "answers" array.
+
 LIVE SAMMY FACTS:
 ${liveFacts}
+
 KNOWLEDGE BASE:
 ${dbText}`;
 }
@@ -738,7 +496,7 @@ async function askGemini(question, prompt, apiKey, label) {
   }
 
   if (!resp.ok) {
-    const errText = await resp.text().catch(() => "");
+    const errText = await resp.text();
     let upstream = null;
 
     try {
@@ -812,7 +570,7 @@ async function askGemini(question, prompt, apiKey, label) {
     raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim()
   );
 
-  if (!parsed || !Array.isArray(parsed.answers) || !parsed.answers.length) {
+  if (!parsed || typeof parsed.answer !== "string") {
     throw new AIError(
       label,
       "INVALID_JSON",
@@ -821,13 +579,9 @@ async function askGemini(question, prompt, apiKey, label) {
     );
   }
 
-  const slots = parsed.answers.map(
-    s => (typeof s === "string" ? s.trim().toUpperCase() : "UNKNOWN") || "UNKNOWN"
-  );
+  const answer = parsed.answer.trim().toUpperCase();
 
-  const finalSlots = slots.filter(s => s !== "UNKNOWN");
-
-  if (!finalSlots.length) {
+  if (!answer || answer === "UNKNOWN") {
     throw new AIError(
       label,
       "NO_ANSWER",
@@ -837,10 +591,8 @@ async function askGemini(question, prompt, apiKey, label) {
   }
 
   return {
-    answer: finalSlots.join(""),
-    provider: label.toLowerCase(),
-    slots,
-    parts: finalSlots
+    answer,
+    provider: label.toLowerCase()
   };
 }
 
@@ -966,8 +718,6 @@ export default {
       return json({ error: "No question provided" }, 400);
     }
 
-    const wantAlternatives = body.alternatives !== false;
-
     let suffix = "";
 
     const suffixMatch = question.match(/\s*\+(\d+)\s*$/);
@@ -982,19 +732,13 @@ export default {
     const dbAnswer = await exactLookup(question);
 
     if (dbAnswer) {
-      const dbValues = wantAlternatives
-        ? await getDbValues()
-        : null;
-
       return json(
         buildResponse(
           {
             answer: dbAnswer,
-            provider: "database",
-            parts: [dbAnswer]
+            provider: "database"
           },
-          suffix,
-          dbValues
+          suffix
         ),
         200
       );
@@ -1003,12 +747,8 @@ export default {
     try {
       const result = await askAI(question, env);
 
-      const dbValues = wantAlternatives
-        ? await getDbValues()
-        : null;
-
       return json(
-        buildResponse(result, suffix, dbValues),
+        buildResponse(result, suffix),
         200
       );
     } catch (err) {
