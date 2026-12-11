@@ -1,84 +1,125 @@
-
 // OTEX Riddle AI Worker — Cloudflare Worker (ES Module)
-// Single-answer Riddle AI: Gemini 1 primary + Gemini 2 backup
-// Separate Gemini Observer + TEMP_MEMORY KV.
-// Multiple-answer generation completely removed.
+// 1 vollständige DB — Gemini 1 (Haupt) + Gemini 2 (Backup) + Unknown Logger
+// + Temporärer KI-Speicher (2h, Cloudflare KV: TEMP_MEMORY)
+// Gespeicherte Infos werden als Zusatz-Einträge direkt in den AI-Prompt eingefügt.
 
 const REPO_BASE = "https://raw.githubusercontent.com/freedrag8-cell/otex-riddle-worker/refs/heads/main";
 const DATABASE_URL = `${REPO_BASE}/db.txt`;
+
+// GitHub Unknown Logger Config
 const GITHUB_OWNER = "freedrag8-cell";
 const GITHUB_REPO = "otex-riddle-worker";
 const GITHUB_FILE = "unknown.txt";
 const GITHUB_BRANCH = "main";
 
-const AI_TIMEOUT_MS = 20000;
-const OBSERVER_MODEL = "gemini-3.5-flash-lite";
-const OBSERVER_MEMORY_KEY = "sammy_live_facts_v1";
-const OBSERVER_MAX_FACTS = 80;
-const OBSERVER_MAX_ANNOUNCEMENT = 1200;
+// ── Modelle ───────────────────────────────────────────────────
+const GEMINI_MODEL_MAIN   = "gemini-3.5-flash-lite";
+const GEMINI_MODEL_BACKUP = "gemini-3.6-flash";
 
+// ── Memory TTL ────────────────────────────────────────────────
+const MEMORY_TTL_SECONDS = 60 * 60 * 2;
+const MEMORY_TTL_MS      = MEMORY_TTL_SECONDS * 1000;
+const MEMORY_CATEGORY    = "location";
+
+// ── DB Cache ──────────────────────────────────────────────────
+const DB_CACHE_MS = 5 * 60 * 1000;
 let dbCache = null;
 
 async function loadDB() {
-  if (dbCache) return dbCache;
-
+  if (dbCache && Date.now() - dbCache.loadedAt < DB_CACHE_MS) return dbCache;
   const resp = await fetch(DATABASE_URL);
-  if (!resp.ok) throw new Error(`DB fetch failed: ${resp.status}`);
-
+  if (!resp.ok) {
+    if (dbCache) return dbCache;
+    throw new Error(`DB fetch failed: ${resp.status}`);
+  }
   const text = await resp.text();
   const map = new Map();
-
+  const entries = [];
   for (const line of text.split("\n")) {
     const eq = line.indexOf("=");
     if (eq === -1) continue;
-
     const key = line.slice(0, eq).trim().toLowerCase();
     const val = line.slice(eq + 1).trim().toUpperCase();
-
-    if (key && val) map.set(key, val);
+    if (key && val) {
+      map.set(key, val);
+      entries.push({ nkey: normalizeQ(key), val });
+    }
   }
-
-  dbCache = { text, map };
+  dbCache = { text, map, entries, loadedAt: Date.now() };
   return dbCache;
 }
 
+// ── Exakter Lookup ────────────────────────────────────────────
 async function exactLookup(question) {
+  const q = question.toLowerCase().trim();
   try {
     const entry = await loadDB();
-    return entry.map.get(question.toLowerCase().trim()) || null;
+    if (entry.map.has(q)) return entry.map.get(q);
   } catch (e) {
     console.error(`[OTEX] exactLookup error: ${e}`);
+  }
+  return null;
+}
+
+function normalizeQ(s) {
+  return String(s)
+    .toLowerCase()
+    .replace(/['’`]/g, "")
+    .replace(/[^a-z0-9äöüß\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function levenshtein(a, b, maxDist) {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (cur[j] < rowMin) rowMin = cur[j];
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+async function fuzzyLookup(question) {
+  try {
+    const entry = await loadDB();
+    const q = normalizeQ(question);
+    if (!q) return null;
+    const allowFuzzy = q.length >= 8;
+    const candidates = [];
+    for (const e of entry.entries) {
+      const maxLen = Math.max(q.length, e.nkey.length);
+      const maxDist = allowFuzzy ? Math.floor(maxLen * 0.15) : 0;
+      const d = levenshtein(q, e.nkey, maxDist);
+      if (d <= maxDist) candidates.push({ d, val: e.val, key: e.nkey });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((x, y) => x.d - y.d);
+    const best = candidates[0];
+    const rival = candidates.find(c => c.val !== best.val);
+    if (rival && rival.d - best.d < 1) return null;
+    return best.val;
+  } catch (e) {
+    console.error(`[FUZZY] error: ${e}`);
     return null;
   }
 }
 
-// ── Single-answer response ────────────────────────────────────
-
-function buildResponse(result, suffix = "") {
-  const response = {
-    answer: result.answer + suffix,
-    provider: result.provider
-  };
-
-  if (Array.isArray(result.failures) && result.failures.length) {
-    response.provider_errors = result.failures.map(e => e.toJSON());
-  }
-
-  return response;
-}
-
-// ── GitHub Unknown Logger (only genuine no-answer cases) ──────
-
+// ── GitHub Unknown Logger ─────────────────────────────────────
 async function logUnknown(question, token) {
   if (!token) return;
-
   try {
-    const apiBase =
-      `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${GITHUB_FILE}`;
-
+    const apiBase = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${GITHUB_FILE}`;
     let currentContent = "";
     let sha = null;
-
     const getResp = await fetch(apiBase, {
       headers: {
         "Authorization": `Bearer ${token}`,
@@ -86,38 +127,24 @@ async function logUnknown(question, token) {
         "User-Agent": "OTEX-Worker"
       }
     });
-
     if (getResp.ok) {
       const data = await getResp.json();
       sha = data.sha;
       currentContent = atob(data.content.replace(/\n/g, ""));
     }
-
-    const lines = currentContent
-      .split("\n")
-      .map(l => l.trim())
-      .filter(Boolean);
-
-    const qLower = question.toLowerCase().trim();
-
-    if (lines.some(l => l.toLowerCase().includes(qLower))) {
-      return;
-    }
-
+    const lines = currentContent.split("\n").map(l => l.trim()).filter(Boolean);
+    const questionLower = question.toLowerCase().trim();
+    if (lines.some(l => l.toLowerCase().includes(questionLower))) return;
     const timestamp = new Date().toISOString().slice(0, 10);
-
     const newContent = currentContent
       ? currentContent.trimEnd() + `\n${timestamp} | ${question}\n`
       : `${timestamp} | ${question}\n`;
-
-    const payload = {
+    const body = {
       message: `log: unknown "${question.slice(0, 50)}"`,
       content: btoa(unescape(encodeURIComponent(newContent))),
-      branch: GITHUB_BRANCH
+      branch: GITHUB_BRANCH,
     };
-
-    if (sha) payload.sha = sha;
-
+    if (sha) body.sha = sha;
     const putResp = await fetch(apiBase, {
       method: "PUT",
       headers: {
@@ -126,665 +153,323 @@ async function logUnknown(question, token) {
         "Content-Type": "application/json",
         "User-Agent": "OTEX-Worker"
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(body)
     });
-
-    if (!putResp.ok) {
-      console.error(
-        `[LOGGER] Failed: ${putResp.status} ${(await putResp.text()).slice(0, 200)}`
-      );
-    } else {
-      console.log(`[LOGGER] ✓ Logged: "${question}"`);
-    }
+    if (!putResp.ok) console.error(`[LOGGER] Failed: ${putResp.status}`);
   } catch (e) {
     console.error(`[LOGGER] Error: ${e}`);
   }
 }
 
-// ── Live Observer memory ──────────────────────────────────────
-
-async function readObserverFacts(env) {
-  if (!env.TEMP_MEMORY) return {};
-
-  try {
-    return (await env.TEMP_MEMORY.get(OBSERVER_MEMORY_KEY, "json")) || {};
-  } catch (e) {
-    console.error(`[OBSERVER] KV read failed: ${e}`);
-    return {};
-  }
+// ── Memory → Zusatz-Einträge ──────────────────────────────────
+function memoryPhrasings(value) {
+  return [
+    `where am i = ${value}`,
+    `where am i going = ${value}`,
+    `where are you = ${value}`,
+    `where is sammy = ${value}`,
+    `where is sammy going = ${value}`,
+    `where is he = ${value}`,
+    `what is my location = ${value}`,
+    `what is sammys location = ${value}`,
+  ];
 }
 
-async function observeAnnouncement(announcement, env) {
-  if (typeof announcement !== "string" || !announcement.trim()) {
-    return json({ error: "No announcement provided" }, 400);
-  }
-
-  if (!env.GEMINI_OBSERVER_KEY || env.GEMINI_OBSERVER_KEY.length < 5) {
-    return json({ error: "GEMINI_OBSERVER_KEY is not configured" }, 500);
-  }
-
-  if (!env.TEMP_MEMORY) {
-    return json({ error: "TEMP_MEMORY KV binding is missing" }, 500);
-  }
-
-  const clipped = announcement.trim().slice(0, OBSERVER_MAX_ANNOUNCEMENT);
-
-  const prompt = `You are a passive fact extractor for announcements written by Sammy in the Roblox game Steal a Brainrot.
-Extract ONLY concrete, potentially useful facts that could help answer future personal/context riddles about Sammy.
-Ignore small talk, opinions, questions, suggestions, requests for ideas, vague update teasers, and unrelated chatter.
-Examples:
-"I'm on my laptop rn" => {"DEVICE":"LAPTOP"}
-"I'm at my parents rn" => {"LOCATION":"PARENTS"}
-"I'm flying to Brazil today" => {"DESTINATION":"BRAZIL"}
-"Today I'm watching Unstable SMP" => {"CURRENTLY_WATCHING":"UNSTABLE SMP"}
-"You get Coco and Mello after a 14 day streak in Advent Calendar" => {"REWARD_COCO_AND_MELLO":"14 DAY STREAK IN ADVENT CALENDAR"}
-Return ONLY JSON in this exact shape: {"facts":{"CATEGORY":"VALUE"}}.
-If there are no useful facts, return {"facts":{}}.
-Use short uppercase category names and concise uppercase values. Do not infer facts. Only extract what the announcement explicitly says.`;
-
-  const url =
-    `https://generativelanguage.googleapis.com/v1beta/models/${OBSERVER_MODEL}:generateContent?key=${env.GEMINI_OBSERVER_KEY}`;
-
-  let response;
-
-  try {
-    response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        system_instruction: {
-          parts: [{ text: prompt }]
-        },
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: clipped }]
-          }
-        ],
-        generationConfig: {
-          temperature: 0,
-          responseMimeType: "application/json",
-          maxOutputTokens: 256
-        }
-      }),
-      signal: AbortSignal.timeout(12000)
-    });
-  } catch (e) {
-    console.error(`[OBSERVER] Request failed: ${String(e).slice(0, 180)}`);
-    return json({ error: "Observer request failed" }, 502);
-  }
-
-  if (!response.ok) {
-    const detail = (await response.text().catch(() => "")).slice(0, 300);
-    console.error(`[OBSERVER] Gemini HTTP ${response.status}: ${detail}`);
-    return json(
-      { error: "Observer Gemini request failed", status: response.status },
-      502
-    );
-  }
-
-  let payload;
-
-  try {
-    payload = await response.json();
-  } catch {
-    return json({ error: "Invalid observer response" }, 502);
-  }
-
-  const raw = payload?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-
-  let extracted;
-
-  try {
-    extracted = JSON.parse(raw);
-  } catch {
-    return json({ ignored: true, reason: "No valid facts extracted" });
-  }
-
-  const incoming = extracted?.facts;
-
-  if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
-    return json({ ignored: true });
-  }
-
-  const facts = await readObserverFacts(env);
-  let updated = 0;
-
-  for (const [category, value] of Object.entries(incoming)) {
-    const key = String(category)
-      .trim()
-      .toUpperCase()
-      .replace(/[^A-Z0-9_]/g, "_")
-      .slice(0, 48);
-
-    if (!key || typeof value !== "string") continue;
-
-    const clean = value.trim().toUpperCase().slice(0, 160);
-    if (!clean) continue;
-
-    // Same category is replaced; unrelated facts remain.
-    facts[key] = clean;
-    updated++;
-  }
-
-  if (!updated) {
-    return json({ ignored: true, facts: 0 });
-  }
-
-  const entries = Object.entries(facts);
-
-  if (entries.length > OBSERVER_MAX_FACTS) {
-    const trimmed = Object.fromEntries(
-      entries.slice(-OBSERVER_MAX_FACTS)
-    );
-
-    await env.TEMP_MEMORY.put(
-      OBSERVER_MEMORY_KEY,
-      JSON.stringify(trimmed)
-    );
-  } else {
-    await env.TEMP_MEMORY.put(
-      OBSERVER_MEMORY_KEY,
-      JSON.stringify(facts)
-    );
-  }
-
-  console.log(`[OBSERVER] Stored ${updated} fact(s)`);
-
-  return json({ ok: true, updated });
+function buildMemoryFacts(memories) {
+  if (!memories.length) return "";
+  const lines = [];
+  for (const m of memories) lines.push(...memoryPhrasings(m.value));
+  return "\n" + lines.join("\n");
 }
 
-// ── Riddle prompt ─────────────────────────────────────────────
-
-function buildPrompt(dbText, observerFacts = {}) {
-  const liveFacts = Object.keys(observerFacts).length
-    ? JSON.stringify(observerFacts)
-    : "{}";
-
+// ── System Prompt ─────────────────────────────────────────────
+function buildPrompt(dbText, memoryFacts) {
   return `You are a lookup tool for the Roblox game "Steal a Brainrot".
-You have access to the DATABASE and the LIVE SAMMY FACTS below.
+You have access to ONLY the following knowledge base.
+Use ONLY these sources of truth. Never guess or invent answers.
+For each sub-question, output the exact uppercase database value, or UNKNOWN.
+Output ONLY valid JSON in the existing format:
+{"answers":["ANSWER1","UNKNOWN"]}
+MAIN DATABASE:
+${dbText}
+${memoryFacts ? `LIVE DATABASE:\n${memoryFacts}` : ""}`;
+}
 
-STRICT RULES:
-- Return EXACTLY ONE answer.
-- Do NOT return multiple answers, alternatives, variations, lists, or suggestions.
-- Use the database as the source of truth for game/database questions. Do NOT use outside knowledge.
-- Use LIVE SAMMY FACTS only for questions about Sammy's explicitly stated current/personal context (for example device, location, destination, or what he is watching).
-- Do not invent, infer, or guess facts.
-- If the answer is not present in the database or live facts, output UNKNOWN.
-- If the question asks for a combined answer, combine the relevant facts into one answer.
-- Output ONLY valid JSON in this exact format: {"answer":"ANSWER"}.
-- Never output an "answers" array.
+// ── Memory System Prompt ──────────────────────────────────────
+const MEMORY_SYSTEM_PROMPT = `You are a memory extraction assistant.
+Decide whether a message contains a concrete temporary personal fact worth storing.
+Output ONLY JSON.
 
-LIVE SAMMY FACTS:
-${liveFacts}
+Examples:
+"I'm on my laptop" -> {"action":"store","category":"device","value":"LAPTOP"}
+"I'm at my parents" -> {"action":"store","category":"location","value":"PARENTS"}
+"I'm flying to Brazil" -> {"action":"store","category":"destination","value":"BRAZIL"}
+"I'm watching Unstable SMP" -> {"action":"store","category":"currently_watching","value":"UNSTABLE SMP"}
 
-KNOWLEDGE BASE:
-${dbText}`;
+For multiple facts, return:
+{"action":"store","facts":[{"category":"device","value":"LAPTOP"},{"category":"location","value":"PARENTS"}]}
+
+For questions return {"action":"query","category":"location"}.
+For irrelevant messages return {"action":"none"}.
+
+Only store explicit facts. Never guess. Values must be concise uppercase strings.
+Ignore greetings, opinions, speculation, generic announcements and riddles.`;
+
+// ── Gemini URL Builder ────────────────────────────────────────
+function geminiUrl(model, apiKey) {
+  return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+}
+
+function thinkingLevelsFor(model) {
+  if (model === GEMINI_MODEL_BACKUP && model !== GEMINI_MODEL_MAIN) return ["minimal", "low"];
+  return [];
+}
+
+function looksLikeStatement(q) {
+  const s = q.toLowerCase().trim();
+  if (s.endsWith("?")) return false;
+  if (/^(what|where|who|whom|whose|which|when|why|how|is|are|do|does|did|can|could|will|would)\b/.test(s)) return false;
+  return /\b(i['’]?m|im|i am|i will|gonna|going|heading|headed|on my|on the|at my|at the|at home|at school|at work|in the|in a|just got|visiting|visit|staying|traveling|travelling|watching|playing|using)\b/.test(s);
+}
+
+async function detectMemoryIntent(question, apiKey, label) {
+  const url = geminiUrl(GEMINI_MODEL_MAIN, apiKey);
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      system_instruction: { parts: [{ text: MEMORY_SYSTEM_PROMPT }] },
+      contents: [{ role: "user", parts: [{ text: question }] }],
+      generationConfig: { temperature: 0, maxOutputTokens: 128 },
+    }),
+  });
+  if (!resp.ok) throw new Error(`[MEMORY-DETECT][${label}] HTTP ${resp.status}`);
+  const data = await resp.json();
+  const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  return extractJSON(raw);
+}
+
+async function storeMemory(kv, userId, category, value) {
+  if (!kv) return false;
+  try {
+    const key = `mem:${userId}:${category}`;
+    const now = Date.now();
+    await kv.put(key, JSON.stringify({
+      value,
+      createdAt: now,
+      expiresAt: now + MEMORY_TTL_MS
+    }), { expirationTtl: MEMORY_TTL_SECONDS });
+    return true;
+  } catch (e) {
+    console.error(`[MEMORY] store error: ${e}`);
+    return false;
+  }
+}
+
+async function getAllMemories(kv, userId) {
+  if (!kv) return [];
+  try {
+    const prefix = `mem:${userId}:`;
+    const list = await kv.list({ prefix });
+    const out = [];
+    for (const item of list.keys) {
+      const raw = await kv.get(item.name);
+      if (!raw) continue;
+      const entry = JSON.parse(raw);
+      if (!entry.expiresAt || Date.now() > entry.expiresAt) {
+        await kv.delete(item.name).catch(() => {});
+        continue;
+      }
+      out.push({ category: item.name.slice(prefix.length), value: entry.value });
+    }
+    return out;
+  } catch (e) {
+    console.error(`[MEMORY] read error: ${e}`);
+    return [];
+  }
 }
 
 function extractJSON(raw) {
   if (!raw) return null;
-
-  let cleaned = raw.replace(
-    /```json[\s\S]*?```/gi,
-    m => m.replace(/```json|```/gi, "")
-  );
-
-  cleaned = cleaned.replace(
-    /```[\s\S]*?```/gi,
-    m => m.replace(/```/gi, "")
-  );
-
-  const start = cleaned.indexOf("{");
-  const end = cleaned.lastIndexOf("}");
-
-  if (start === -1 || end === -1 || end < start) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(cleaned.slice(start, end + 1));
-  } catch {
-    return null;
-  }
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start < 0 || end < 0) return null;
+  try { return JSON.parse(raw.slice(start, end + 1)); }
+  catch { return null; }
 }
 
-const ERROR_MESSAGES = {
-  BAD_REQUEST: "Anfrage wurde vom Modell abgelehnt (HTTP 400)",
-  AUTH_FAILED: "API-Key ungültig oder ohne Berechtigung (HTTP 401/403)",
-  MODEL_NOT_FOUND: "Modellname existiert nicht oder ist nicht verfügbar (HTTP 404)",
-  RATE_LIMITED: "Rate-Limit oder Quota erreicht (HTTP 429)",
-  PROVIDER_DOWN: "Gemini-Server nicht verfügbar (HTTP 5xx)",
-  HTTP_ERROR: "Unerwarteter HTTP-Fehler von Gemini",
-  NETWORK_ERROR: "Netzwerkfehler bei der Verbindung zu Gemini",
-  TIMEOUT: `Keine Antwort von Gemini innerhalb von ${AI_TIMEOUT_MS / 1000}s`,
-  INVALID_RESPONSE: "Antwort von Gemini war kein lesbares JSON",
-  BLOCKED: "Anfrage oder Antwort wurde von Gemini blockiert",
-  EMPTY_RESPONSE: "Gemini hat eine leere Antwort geliefert",
-  INVALID_JSON: "Gemini hat kein gültiges Antwort-JSON geliefert",
-  NO_ANSWER: "Keine passende Antwort in der Datenbank gefunden",
-  NO_PROVIDER_CONFIGURED: "Kein Gemini-Key konfiguriert (GEMINI_KEY / GEMINI_KEY2)",
-  DB_UNAVAILABLE: "Datenbank konnte nicht geladen werden",
-  INTERNAL_ERROR: "Unerwarteter interner Fehler"
-};
-
-class AIError extends Error {
-  constructor(
-    provider,
-    code,
-    message,
-    httpStatus = null,
-    upstreamStatus = null
-  ) {
-    super(message || ERROR_MESSAGES[code] || code);
-    this.name = "AIError";
-    this.provider = provider;
-    this.code = code;
-    this.httpStatus = httpStatus;
-    this.upstreamStatus = upstreamStatus;
-  }
-
-  toJSON() {
-    return {
-      provider: String(this.provider).toLowerCase(),
-      code: this.code,
-      message: this.message,
-      http_status: this.httpStatus,
-      upstream_status: this.upstreamStatus
-    };
-  }
-}
-
-class AllProvidersFailedError extends Error {
-  constructor(errors) {
-    super("All providers failed");
-    this.name = "AllProvidersFailedError";
-    this.errors = errors;
-  }
-}
-
-function toAIError(err, provider) {
-  return err instanceof AIError
-    ? err
-    : new AIError(
-        provider,
-        "INTERNAL_ERROR",
-        ERROR_MESSAGES.INTERNAL_ERROR
-      );
-}
-
-function codeFromHttpStatus(status) {
-  if (status === 400) return "BAD_REQUEST";
-  if (status === 401 || status === 403) return "AUTH_FAILED";
-  if (status === 404) return "MODEL_NOT_FOUND";
-  if (status === 429) return "RATE_LIMITED";
-  if (status >= 500) return "PROVIDER_DOWN";
-  return "HTTP_ERROR";
-}
-
-function redact(text, apiKey) {
-  const s = String(text);
-  return apiKey ? s.split(apiKey).join("***") : s;
-}
-
-function classifyFailure(errors) {
-  const codes = errors.map(e => e.code);
-
-  if (codes.includes("NO_ANSWER")) {
-    return { status: 404, code: "NOT_IN_DATABASE" };
-  }
-
-  if (codes.every(c => c === "RATE_LIMITED")) {
-    return { status: 429, code: "RATE_LIMITED" };
-  }
-
-  if (codes.includes("NO_PROVIDER_CONFIGURED")) {
-    return { status: 500, code: "NO_PROVIDER_CONFIGURED" };
-  }
-
-  if (
-    codes.every(c =>
-      ["PROVIDER_DOWN", "NETWORK_ERROR", "TIMEOUT", "RATE_LIMITED"].includes(c)
-    )
-  ) {
-    return { status: 503, code: "PROVIDERS_UNAVAILABLE" };
-  }
-
-  return { status: 502, code: "ALL_PROVIDERS_FAILED" };
-}
-
-async function askGemini(question, prompt, apiKey, label) {
-  console.log(`[${label}] Sending request…`);
-
-  const url =
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`;
-
+async function askGemini(question, prompt, apiKey, label, model) {
+  const url = geminiUrl(model, apiKey);
+  const post = level => fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      system_instruction: { parts: [{ text: prompt }] },
+      contents: [{ role: "user", parts: [{ text: question }] }],
+      generationConfig: {
+        temperature: 0,
+        maxOutputTokens: 512,
+        ...(level ? { thinkingConfig: { thinkingLevel: level } } : {}),
+      },
+    }),
+  });
   let resp;
-
-  try {
-    resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        system_instruction: {
-          parts: [{ text: prompt }]
-        },
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: question }]
-          }
-        ],
-        generationConfig: {
-          temperature: 0,
-          maxOutputTokens: 256
-        }
-      }),
-      signal: AbortSignal.timeout(AI_TIMEOUT_MS)
-    });
-  } catch (e) {
-    const timedOut =
-      e?.name === "TimeoutError" || e?.name === "AbortError";
-
-    const code = timedOut ? "TIMEOUT" : "NETWORK_ERROR";
-
-    console.error(
-      `[${label}] ${code}: ${redact(e, apiKey).slice(0, 200)}`
-    );
-
-    throw new AIError(label, code, ERROR_MESSAGES[code]);
+  for (const level of [...thinkingLevelsFor(model), null]) {
+    resp = await post(level);
+    if (resp.status !== 400) break;
   }
-
-  if (!resp.ok) {
-    const errText = await resp.text();
-    let upstream = null;
-
-    try {
-      upstream = JSON.parse(errText)?.error?.status ?? null;
-    } catch {}
-
-    const code = codeFromHttpStatus(resp.status);
-
-    console.error(
-      `[${label}] HTTP ${resp.status} (${code}): ${redact(errText, apiKey).slice(0, 200)}`
-    );
-
-    throw new AIError(
-      label,
-      code,
-      ERROR_MESSAGES[code],
-      resp.status,
-      upstream
-    );
-  }
-
-  let data;
-
-  try {
-    data = await resp.json();
-  } catch {
-    throw new AIError(
-      label,
-      "INVALID_RESPONSE",
-      ERROR_MESSAGES.INVALID_RESPONSE,
-      resp.status
-    );
-  }
-
-  const blockReason = data?.promptFeedback?.blockReason;
-
-  if (blockReason) {
-    throw new AIError(
-      label,
-      "BLOCKED",
-      `${ERROR_MESSAGES.BLOCKED} (${blockReason})`,
-      resp.status,
-      blockReason
-    );
-  }
-
+  if (!resp.ok) throw new Error(`${label}: HTTP ${resp.status}`);
+  const data = await resp.json();
   const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-
-  if (!raw?.trim()) {
-    const finish = data?.candidates?.[0]?.finishReason ?? null;
-
-    const blocked = [
-      "SAFETY",
-      "PROHIBITED_CONTENT",
-      "RECITATION",
-      "BLOCKLIST"
-    ].includes(finish);
-
-    const code = blocked ? "BLOCKED" : "EMPTY_RESPONSE";
-
-    throw new AIError(
-      label,
-      code,
-      ERROR_MESSAGES[code],
-      resp.status,
-      finish
-    );
+  const parsed = extractJSON(raw);
+  if (!parsed || !Array.isArray(parsed.answers) || !parsed.answers.length) {
+    throw new Error(`${label}: invalid JSON`);
   }
-
-  const parsed = extractJSON(
-    raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim()
+  const slots = parsed.answers.map(s =>
+    (typeof s === "string" ? s.trim().toUpperCase() : "UNKNOWN") || "UNKNOWN"
   );
-
-  if (!parsed || typeof parsed.answer !== "string") {
-    throw new AIError(
-      label,
-      "INVALID_JSON",
-      ERROR_MESSAGES.INVALID_JSON,
-      resp.status
-    );
+  const answers = slots.filter(s => s !== "UNKNOWN");
+  if (!answers.length) {
+    const error = new Error(`${label}: no answer found`);
+    error.noAnswer = true;
+    throw error;
   }
-
-  const answer = parsed.answer.trim().toUpperCase();
-
-  if (!answer || answer === "UNKNOWN") {
-    throw new AIError(
-      label,
-      "NO_ANSWER",
-      ERROR_MESSAGES.NO_ANSWER,
-      resp.status
-    );
-  }
-
-  return {
-    answer,
-    provider: label.toLowerCase()
-  };
+  return { answer: answers.join(""), provider: label.toLowerCase(), slots };
 }
 
-async function askAI(question, env) {
-  let dbEntry;
+// ── Gemini Keys ───────────────────────────────────────────────
+const GEMINI_KEY_NAMES = ["GEMINI_KEY", "GEMINI_KEY2"];
+const KEY_COOLDOWN_MS = 60 * 1000;
+const keyCooldown = new Map();
 
-  try {
-    dbEntry = await loadDB();
-  } catch (e) {
-    console.error(`[OTEX] DB load failed: ${e}`);
-
-    throw new AllProvidersFailedError([
-      new AIError(
-        "DB",
-        "DB_UNAVAILABLE",
-        ERROR_MESSAGES.DB_UNAVAILABLE
-      )
-    ]);
-  }
-
-  const observerFacts = await readObserverFacts(env);
-  const prompt = buildPrompt(dbEntry.text, observerFacts);
-
-  const hasGemini1 =
-    !!env.GEMINI_KEY && env.GEMINI_KEY.length > 5;
-
-  const hasGemini2 =
-    !!env.GEMINI_KEY2 && env.GEMINI_KEY2.length > 5;
-
-  if (!hasGemini1 && !hasGemini2) {
-    throw new AllProvidersFailedError([
-      new AIError(
-        "CONFIG",
-        "NO_PROVIDER_CONFIGURED",
-        ERROR_MESSAGES.NO_PROVIDER_CONFIGURED
-      )
-    ]);
-  }
-
-  const failures = [];
-
-  if (hasGemini1) {
-    try {
-      const result = await askGemini(
-        question,
-        prompt,
-        env.GEMINI_KEY,
-        "GEMINI-1"
-      );
-
-      result.failures = failures;
-      return result;
-    } catch (err) {
-      const e = toAIError(err, "GEMINI-1");
-      failures.push(e);
-
-      console.warn(
-        `[GEMINI-1] Failed: ${e.code} — ${hasGemini2 ? "trying Gemini 2 backup" : "no backup configured"}`
-      );
-    }
-  }
-
-  if (hasGemini2) {
-    try {
-      const result = await askGemini(
-        question,
-        prompt,
-        env.GEMINI_KEY2,
-        "GEMINI-2"
-      );
-
-      result.failures = failures;
-      return result;
-    } catch (err) {
-      const e = toAIError(err, "GEMINI-2");
-      failures.push(e);
-
-      console.warn(`[GEMINI-2] Failed: ${e.code}`);
-    }
-  }
-
-  throw new AllProvidersFailedError(failures);
+function getGeminiSlots(env) {
+  return GEMINI_KEY_NAMES.map((name, i) => ({
+    key: env[name],
+    label: `GEMINI-${i + 1}`,
+    model: i === 0 ? GEMINI_MODEL_MAIN : GEMINI_MODEL_BACKUP,
+  })).filter(s => s.key && s.key.length > 5);
 }
 
+function orderedSlots(slots) {
+  const now = Date.now();
+  const ready = slots.filter(s => (keyCooldown.get(s.label) || 0) <= now);
+  return ready.length ? ready : slots;
+}
+
+async function askAI(question, env, memoryFacts) {
+  const db = await loadDB();
+  const prompt = buildPrompt(db.text, memoryFacts);
+  const slots = orderedSlots(getGeminiSlots(env));
+  let lastError;
+  for (const slot of slots) {
+    try {
+      return await askGemini(question, prompt, slot.key, slot.label, slot.model);
+    } catch (e) {
+      lastError = e;
+      if (/HTTP (429|403)/.test(e.message)) keyCooldown.set(slot.label, Date.now() + KEY_COOLDOWN_MS);
+    }
+  }
+  throw lastError || new Error("No AI provider configured");
+}
+
+// ── Main Handler ──────────────────────────────────────────────
 export default {
   async fetch(request, env, ctx) {
-    const cors = {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type"
-    };
-
     if (request.method === "OPTIONS") {
-      return new Response(null, { headers: cors });
+      return new Response(null, {
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type",
+        },
+      });
     }
-
-    if (request.method !== "POST") {
-      return new Response("Method Not Allowed", { status: 405 });
-    }
-
-    const url = new URL(request.url);
+    if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
 
     let body;
+    try { body = await request.json(); }
+    catch { return json({ error: "Invalid JSON" }, 400); }
 
-    try {
-      body = await request.json();
-    } catch {
-      return json({ error: "Invalid JSON" }, 400);
-    }
+    let question = typeof body.question === "string" ? body.question.trim() : "";
+    if (!question) return json({ error: "No question provided" }, 400);
 
-    // Observer endpoint: separate Gemini key, stores facts only;
-    // never logs to unknown.txt.
-    if (url.pathname.replace(/\/+$/, "") === "/observe") {
-      return observeAnnouncement(body.announcement, env);
-    }
-
-    let question =
-      typeof body.question === "string"
-        ? body.question.trim()
-        : "";
-
-    if (!question) {
-      return json({ error: "No question provided" }, 400);
-    }
+    const userId = typeof body.userId === "string" && body.userId.trim()
+      ? body.userId.trim().toLowerCase()
+      : "sammy";
 
     let suffix = "";
-
-    const suffixMatch = question.match(/\s*\+(\d+)\s*$/);
-
-    if (suffixMatch) {
-      suffix = suffixMatch[1];
-      question = question.slice(0, suffixMatch.index).trim();
+    const match = question.match(/\s*\+(\d+)\s*$/);
+    if (match) {
+      suffix = match[1];
+      question = question.slice(0, match.index).trim();
     }
 
-    console.log(`[OTEX] Question: "${question}"`);
+    const kv = env.TEMP_MEMORY || null;
+    const slots = getGeminiSlots(env);
+    let intent = null;
 
-    const dbAnswer = await exactLookup(question);
-
-    if (dbAnswer) {
-      return json(
-        buildResponse(
-          {
-            answer: dbAnswer,
-            provider: "database"
-          },
-          suffix
-        ),
-        200
-      );
-    }
-
-    try {
-      const result = await askAI(question, env);
-
-      return json(
-        buildResponse(result, suffix),
-        200
-      );
-    } catch (err) {
-      const errors =
-        err instanceof AllProvidersFailedError
-          ? err.errors
-          : [toAIError(err, "WORKER")];
-
-      const summary = errors
-        .map(e => `${String(e.provider).toLowerCase()}:${e.code}`)
-        .join(", ");
-
-      console.error(`[OTEX] All providers failed: ${summary}`);
-
-      if (
-        env.GITHUB_TOKEN &&
-        errors.some(e => e.code === "NO_ANSWER")
-      ) {
-        ctx.waitUntil(
-          logUnknown(question, env.GITHUB_TOKEN)
-        );
+    if (slots.length && kv && looksLikeStatement(question)) {
+      for (const slot of orderedSlots(slots)) {
+        try {
+          intent = await detectMemoryIntent(question, slot.key, slot.label);
+          if (intent) break;
+        } catch (e) {
+          console.error(`[MEMORY] detect failed: ${e}`);
+        }
       }
 
-      const { status, code } = classifyFailure(errors);
+      if (intent?.action === "store") {
+        const facts = Array.isArray(intent.facts)
+          ? intent.facts
+          : [{ category: intent.category, value: intent.value }];
 
-      return json(
-        {
-          error: "All providers failed",
-          code,
-          detail: summary,
-          providers: errors.map(e => e.toJSON())
-        },
-        status
-      );
+        const stored = [];
+        for (const fact of facts) {
+          if (!fact?.category || !fact?.value) continue;
+          const category = String(fact.category).toLowerCase().replace(/[^a-z0-9_]/g, "");
+          const value = String(fact.value).trim().toUpperCase().slice(0, 160);
+          if (!category || !value) continue;
+          if (await storeMemory(kv, userId, category, value)) stored.push({ category, value });
+        }
+
+        if (stored.length) {
+          return json({
+            answer: stored.map(x => x.value).join(" "),
+            provider: "temporary-memory-stored"
+          }, 200);
+        }
+      }
     }
-  }
+
+    const memories = await getAllMemories(kv, userId);
+    const memoryFacts = buildMemoryFacts(memories);
+
+    if (memories.length && intent?.action === "query") {
+      const requested = memories.find(m =>
+        !intent.category || m.category === String(intent.category).toLowerCase()
+      );
+      if (requested) return json({ answer: requested.value + suffix, provider: "temporary-memory" }, 200);
+    }
+
+    const dbAnswer = await exactLookup(question);
+    if (dbAnswer) return json({ answer: dbAnswer + suffix, provider: "database" }, 200);
+
+    const fuzzyAnswer = await fuzzyLookup(question);
+    if (fuzzyAnswer) return json({ answer: fuzzyAnswer + suffix, provider: "database-fuzzy" }, 200);
+
+    try {
+      const result = await askAI(question, env, memoryFacts);
+      result.answer += suffix;
+      return json({ answer: result.answer, provider: result.provider }, 200);
+    } catch (err) {
+      console.error(`[OTEX] AI failed: ${err}`);
+      if (env.GITHUB_TOKEN) ctx.waitUntil(logUnknown(question, env.GITHUB_TOKEN));
+      if (intent?.action === "query" && memories.length) {
+        return json({ answer: memories[0].value + suffix, provider: "temporary-memory" }, 200);
+      }
+      return json({ error: "All providers failed", detail: String(err) }, 502);
+    }
+  },
 };
 
 function json(data, status = 200) {
@@ -793,6 +478,6 @@ function json(data, status = 200) {
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*"
-    }
+    },
   });
 }
