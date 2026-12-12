@@ -187,12 +187,18 @@ function buildPrompt(dbText, memoryFacts) {
   return `You are a lookup tool for the Roblox game "Steal a Brainrot".
 You have access to ONLY the following knowledge base.
 Use ONLY these sources of truth. Never guess or invent answers.
-For each sub-question, output the exact uppercase database value, or UNKNOWN.
-Output ONLY valid JSON in the existing format:
-{"answers":["ANSWER1","UNKNOWN"]}
+The question may contain several sub-questions chained together. Output exactly one slot per sub-question, in the same order.
+Each slot has "options": candidate answers from the knowledge base, UPPERCASE exactly as stored, best match first.
+- "p" = chance (0-100) that this option is exactly what the riddle wants. The first option is your best match.
+- Add extra options ONLY if they come from the knowledge base and could plausibly fit (e.g. real name vs. username). Max 3 options per slot. Never invent options. If only one answer makes sense, give one option.
+- "live": true ONLY if the answer comes from the LIVE DATABASE. A live slot has exactly ONE option with p 100.
+- If a sub-question is not found: {"live":false,"options":[{"a":"UNKNOWN","p":0}]}
+Typos in the question are fine: match by meaning.
+Output ONLY valid JSON, for example:
+{"slots":[{"live":true,"options":[{"a":"BRAZIL","p":100}]},{"live":false,"options":[{"a":"SAMMY","p":80},{"a":"SPYDERSAMMY","p":30}]},{"live":false,"options":[{"a":"UNKNOWN","p":0}]}]}
 MAIN DATABASE:
 ${dbText}
-${memoryFacts ? `LIVE DATABASE:\n${memoryFacts}` : ""}`;
+${memoryFacts ? `LIVE DATABASE (wins over MAIN DATABASE for the same question):\n${memoryFacts}` : ""}`;
 }
 
 // ── Memory System Prompt ──────────────────────────────────────
@@ -298,7 +304,76 @@ function extractJSON(raw) {
   catch { return null; }
 }
 
-async function askGemini(question, prompt, apiKey, label, model) {
+// ── Mehrere Antworten (Kandidaten) ────────────────────────────
+const MAX_COMBOS           = 6;   // höchstens so viele Antworten pro Riddle zurückgeben
+const MAX_OPTIONS_PER_SLOT = 3;   // höchstens so viele Kandidaten pro Teilfrage
+const MIN_ALT_PROB         = 15;  // Alternativen unter dieser Wahrscheinlichkeit (%) werden verworfen
+
+// Wandelt die AI-Antwort in Slots um: [{ live, options:[{a,p}] }]
+// Teilfragen mit UNKNOWN fallen weg. Live-Slots bekommen genau EINE Option.
+function normalizeSlots(parsed, memoryValues) {
+  const memSet = new Set((memoryValues || []).map(v => String(v).toUpperCase()));
+  let rawSlots = [];
+  if (Array.isArray(parsed.slots)) {
+    rawSlots = parsed.slots;
+  } else if (Array.isArray(parsed.answers)) {
+    // altes Format als Fallback
+    rawSlots = parsed.answers.map(a => ({ live: false, options: [{ a, p: 100 }] }));
+  }
+
+  const out = [];
+  for (const s of rawSlots) {
+    const rawOpts = Array.isArray(s?.options) ? s.options : (typeof s === "string" ? [{ a: s, p: 100 }] : []);
+    const opts = [];
+    for (const o of rawOpts) {
+      const a = typeof o === "string" ? o : o?.a;
+      if (typeof a !== "string") continue;
+      const ans = a.trim().toUpperCase();
+      if (!ans || ans === "UNKNOWN") continue;
+      let p = typeof o === "object" ? Number(o.p) : 100;
+      if (!Number.isFinite(p)) p = 50;
+      opts.push({ a: ans, p: Math.max(0, Math.min(100, p)) });
+    }
+    if (!opts.length) continue;
+    opts.sort((x, y) => y.p - x.p);
+
+    // Live-Antwort: von der AI markiert ODER die beste Option ist ein gespeicherter Memory-Wert
+    const live = s?.live === true || memSet.has(opts[0].a);
+    const kept = live
+      ? [{ a: opts[0].a, p: 100 }]
+      : opts.slice(0, MAX_OPTIONS_PER_SLOT).filter((o, i) => i === 0 || o.p >= MIN_ALT_PROB);
+    out.push({ live, options: kept });
+  }
+  return out;
+}
+
+// Baut alle Kombinationen, sortiert nach Gesamt-Wahrscheinlichkeit.
+// Platz 1 = jeweils beste Option jeder Teilfrage. Live-Slots haben nur eine Option → bleiben immer gleich.
+function buildCombos(slots) {
+  let combos = [{ parts: [], score: 1 }];
+  for (const slot of slots) {
+    const next = [];
+    for (const c of combos) {
+      for (const o of slot.options) {
+        next.push({ parts: [...c.parts, o.a], score: c.score * (o.p / 100) });
+      }
+    }
+    next.sort((x, y) => y.score - x.score);
+    combos = next.slice(0, 30);
+  }
+  const seen = new Set();
+  const result = [];
+  for (const c of combos) {
+    const s = c.parts.join("");
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    result.push(s);
+    if (result.length >= MAX_COMBOS) break;
+  }
+  return result;
+}
+
+async function askGemini(question, prompt, apiKey, label, model, memoryValues) {
   const url = geminiUrl(model, apiKey);
   const post = level => fetch(url, {
     method: "POST",
@@ -308,7 +383,7 @@ async function askGemini(question, prompt, apiKey, label, model) {
       contents: [{ role: "user", parts: [{ text: question }] }],
       generationConfig: {
         temperature: 0,
-        maxOutputTokens: 512,
+        maxOutputTokens: 1024,
         ...(level ? { thinkingConfig: { thinkingLevel: level } } : {}),
       },
     }),
@@ -322,19 +397,18 @@ async function askGemini(question, prompt, apiKey, label, model) {
   const data = await resp.json();
   const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
   const parsed = extractJSON(raw);
-  if (!parsed || !Array.isArray(parsed.answers) || !parsed.answers.length) {
+  if (!parsed || (!Array.isArray(parsed.slots) && !Array.isArray(parsed.answers))) {
     throw new Error(`${label}: invalid JSON`);
   }
-  const slots = parsed.answers.map(s =>
-    (typeof s === "string" ? s.trim().toUpperCase() : "UNKNOWN") || "UNKNOWN"
-  );
-  const answers = slots.filter(s => s !== "UNKNOWN");
-  if (!answers.length) {
+  const slots = normalizeSlots(parsed, memoryValues);
+  if (!slots.length) {
     const error = new Error(`${label}: no answer found`);
     error.noAnswer = true;
     throw error;
   }
-  return { answer: answers.join(""), provider: label.toLowerCase(), slots };
+  const answers = buildCombos(slots);
+  console.log(`[${label}] ✓ Answers: ${answers.join(" | ")}`);
+  return { answer: answers[0], answers, provider: label.toLowerCase(), slots };
 }
 
 // ── Gemini Keys ───────────────────────────────────────────────
@@ -356,14 +430,14 @@ function orderedSlots(slots) {
   return ready.length ? ready : slots;
 }
 
-async function askAI(question, env, memoryFacts) {
+async function askAI(question, env, memoryFacts, memoryValues) {
   const db = await loadDB();
   const prompt = buildPrompt(db.text, memoryFacts);
   const slots = orderedSlots(getGeminiSlots(env));
   let lastError;
   for (const slot of slots) {
     try {
-      return await askGemini(question, prompt, slot.key, slot.label, slot.model);
+      return await askGemini(question, prompt, slot.key, slot.label, slot.model, memoryValues);
     } catch (e) {
       lastError = e;
       if (/HTTP (429|403)/.test(e.message)) keyCooldown.set(slot.label, Date.now() + KEY_COOLDOWN_MS);
@@ -433,8 +507,10 @@ export default {
         }
 
         if (stored.length) {
+          const storedAnswer = stored.map(x => x.value).join(" ");
           return json({
-            answer: stored.map(x => x.value).join(" "),
+            answer: storedAnswer,
+            answers: [storedAnswer],
             provider: "temporary-memory-stored"
           }, 200);
         }
@@ -448,24 +524,24 @@ export default {
       const requested = memories.find(m =>
         !intent.category || m.category === String(intent.category).toLowerCase()
       );
-      if (requested) return json({ answer: requested.value + suffix, provider: "temporary-memory" }, 200);
+      if (requested) return json({ answer: requested.value + suffix, answers: [requested.value + suffix], provider: "temporary-memory" }, 200);
     }
 
     const dbAnswer = await exactLookup(question);
-    if (dbAnswer) return json({ answer: dbAnswer + suffix, provider: "database" }, 200);
+    if (dbAnswer) return json({ answer: dbAnswer + suffix, answers: [dbAnswer + suffix], provider: "database" }, 200);
 
     const fuzzyAnswer = await fuzzyLookup(question);
-    if (fuzzyAnswer) return json({ answer: fuzzyAnswer + suffix, provider: "database-fuzzy" }, 200);
+    if (fuzzyAnswer) return json({ answer: fuzzyAnswer + suffix, answers: [fuzzyAnswer + suffix], provider: "database-fuzzy" }, 200);
 
     try {
-      const result = await askAI(question, env, memoryFacts);
-      result.answer += suffix;
-      return json({ answer: result.answer, provider: result.provider }, 200);
+      const result = await askAI(question, env, memoryFacts, memories.map(m => m.value));
+      const answers = result.answers.map(a => a + suffix);
+      return json({ answer: answers[0], answers, provider: result.provider }, 200);
     } catch (err) {
       console.error(`[OTEX] AI failed: ${err}`);
       if (env.GITHUB_TOKEN) ctx.waitUntil(logUnknown(question, env.GITHUB_TOKEN));
       if (intent?.action === "query" && memories.length) {
-        return json({ answer: memories[0].value + suffix, provider: "temporary-memory" }, 200);
+        return json({ answer: memories[0].value + suffix, answers: [memories[0].value + suffix], provider: "temporary-memory" }, 200);
       }
       return json({ error: "All providers failed", detail: String(err) }, 502);
     }
