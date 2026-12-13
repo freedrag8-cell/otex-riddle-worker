@@ -260,12 +260,13 @@ async function detectMemoryIntent(question, apiKey, label) {
     body: JSON.stringify({
       system_instruction: { parts: [{ text: MEMORY_SYSTEM_PROMPT }] },
       contents: [{ role: "user", parts: [{ text: question }] }],
-      generationConfig: { temperature: 0, maxOutputTokens: 128 },
+      generationConfig: { temperature: 0, maxOutputTokens: 512, responseMimeType: "application/json" },
     }),
   });
   if (!resp.ok) throw new Error(`[MEMORY-DETECT][${label}] HTTP ${resp.status}`);
   const data = await resp.json();
-  const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  const raw = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("");
+  console.log(`[MEMORY-DETECT][${label}] "${question.slice(0, 80)}" -> ${String(raw).slice(0, 200)}`);
   return extractJSON(raw);
 }
 
@@ -486,13 +487,14 @@ async function listenAndStore(env, userId, text) {
     try { intent = await detectMemoryIntent(text, slot.key, slot.label); if (intent) break; }
     catch (e) { console.error(`[LISTEN] detect failed: ${e}`); }
   }
+  console.log(`[LISTEN] intent: ${JSON.stringify(intent)}`);
   if (intent?.action !== "store") return;
   const facts = Array.isArray(intent.facts) ? intent.facts : [{ category: intent.category, value: intent.value }];
   for (const fact of facts) {
     if (!fact?.category || !fact?.value) continue;
     const category = String(fact.category).toLowerCase().replace(/[^a-z0-9_]/g, "");
     const value = String(fact.value).trim().toUpperCase().slice(0, 160);
-    if (category && value) await storeMemory(kv, userId, category, value);
+    if (category && value) { const okS = await storeMemory(kv, userId, category, value); console.log(`[LISTEN] stored ${category}=${value} ok=${okS}`); }
   }
 }
 
