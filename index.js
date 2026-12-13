@@ -493,7 +493,7 @@ async function listenAndStore(env, userId, text) {
   for (const fact of facts) {
     if (!fact?.category || !fact?.value) continue;
     const category = String(fact.category).toLowerCase().replace(/[^a-z0-9_]/g, "");
-    const value = String(fact.value).trim().toUpperCase().slice(0, 160);
+    const value = String(fact.value).toUpperCase().replace(/\s+/g, "").slice(0, 160);
     if (category && value) { const okS = await storeMemory(kv, userId, category, value); console.log(`[LISTEN] stored ${category}=${value} ok=${okS}`); }
   }
 }
@@ -560,7 +560,7 @@ export default {
         for (const fact of facts) {
           if (!fact?.category || !fact?.value) continue;
           const category = String(fact.category).toLowerCase().replace(/[^a-z0-9_]/g, "");
-          const value = String(fact.value).trim().toUpperCase().slice(0, 160);
+          const value = String(fact.value).toUpperCase().replace(/\s+/g, "").slice(0, 160);
           if (!category || !value) continue;
           if (await storeMemory(kv, userId, category, value)) stored.push({ category, value });
         }
