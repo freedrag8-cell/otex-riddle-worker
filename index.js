@@ -162,7 +162,18 @@ async function logUnknown(question, token) {
 }
 
 // ── Memory → Zusatz-Einträge ──────────────────────────────────
-function memoryPhrasings(value) {
+function memoryPhrasings(value, category) {
+  if (category === "plans") {
+    return [
+      `what is sammy trying to bring back = ${value}`,
+      `what is sammy trying to do = ${value}`,
+      `what is sammy working on = ${value}`,
+      `what is he trying to bring back = ${value}`,
+      `what is he working on = ${value}`,
+      `what is sammy fixing = ${value}`,
+      `what is being brought back = ${value}`,
+    ];
+  }
   return [
     `where am i = ${value}`,
     `where am i going = ${value}`,
@@ -178,7 +189,7 @@ function memoryPhrasings(value) {
 function buildMemoryFacts(memories) {
   if (!memories.length) return "";
   const lines = [];
-  for (const m of memories) lines.push(...memoryPhrasings(m.value));
+  for (const m of memories) lines.push(...memoryPhrasings(m.value, m.category));
   return "\n" + lines.join("\n");
 }
 
@@ -211,6 +222,9 @@ Examples:
 "I'm at my parents" -> {"action":"store","category":"location","value":"PARENTS"}
 "I'm flying to Brazil" -> {"action":"store","category":"destination","value":"BRAZIL"}
 "I'm watching Unstable SMP" -> {"action":"store","category":"currently_watching","value":"UNSTABLE SMP"}
+"Guys I'm trying to bring back the trade chat" -> {"action":"store","category":"plans","value":"TRADE CHAT"}
+"I'm working on fixing the shop" -> {"action":"store","category":"plans","value":"SHOP"}
+For plans, store only the thing being worked on or brought back, as a short noun phrase.
 
 For multiple facts, return:
 {"action":"store","facts":[{"category":"device","value":"LAPTOP"},{"category":"location","value":"PARENTS"}]}
@@ -219,7 +233,7 @@ For questions return {"action":"query","category":"location"}.
 For irrelevant messages return {"action":"none"}.
 
 Only store explicit facts. Never guess. Values must be concise uppercase strings.
-Ignore greetings, opinions, speculation, generic announcements and riddles.`;
+Ignore greetings, opinions, speculation, generic announcements and riddles. A statement about what the speaker is currently trying to do, fix or bring back is a plan, not a generic announcement.`;
 
 // ── Gemini URL Builder ────────────────────────────────────────
 function geminiUrl(model, apiKey) {
@@ -235,7 +249,7 @@ function looksLikeStatement(q) {
   const s = q.toLowerCase().trim();
   if (s.endsWith("?")) return false;
   if (/^(what|where|who|whom|whose|which|when|why|how|is|are|do|does|did|can|could|will|would)\b/.test(s)) return false;
-  return /\b(i['’]?m|im|i am|i will|gonna|going|heading|headed|on my|on the|at my|at the|at home|at school|at work|in the|in a|just got|visiting|visit|staying|traveling|travelling|watching|playing|using)\b/.test(s);
+  return /\b(i['’‘`]?m|im|i am|i will|gonna|going|heading|headed|on my|on the|at my|at the|at home|at school|at work|in the|in a|just got|visiting|visit|staying|traveling|travelling|watching|playing|using|trying|working on|fixing|bring|bringing)\b/.test(s);
 }
 
 async function detectMemoryIntent(question, apiKey, label) {
@@ -446,6 +460,42 @@ async function askAI(question, env, memoryFacts, memoryValues) {
   throw lastError || new Error("No AI provider configured");
 }
 
+// ── Listener: eigene KI-Abfrage nur zum Speichern ────────────
+let lastListenAt = 0;
+async function listenAndStore(env, userId, text) {
+  const kv = env.TEMP_MEMORY || null;
+  const slots = getGeminiSlots(env);
+  const ownKey = env.GEMINI_KEY_LISTEN && env.GEMINI_KEY_LISTEN.length > 5 ? env.GEMINI_KEY_LISTEN : null;
+  if (!kv || (!slots.length && !ownKey)) return;
+  text = String(text).replace(/\s+/g, " ").trim().slice(0, 300);
+  if (text.length < 8 || text.includes("?")) return; // Fragen/Riddles nie speichern
+  const now = Date.now();
+  if (now - lastListenAt < 800) return; // sanfte Drosselung gegen Spam
+  lastListenAt = now;
+
+  // Dieselbe Nachricht nicht doppelt auswerten (60 s)
+  const seenKey = `seen:${userId}:${text.toLowerCase().slice(0, 80)}`;
+  if (await kv.get(seenKey)) return;
+  await kv.put(seenKey, "1", { expirationTtl: 60 });
+
+  // Backup-Modell/-Key zuerst, damit das Haupt-Modell für Riddles frei bleibt
+  const order = (slots.length ? orderedSlots(slots).slice().reverse() : []);
+  if (ownKey) order.unshift({ key: ownKey, label: "GEMINI-LISTEN", model: GEMINI_MODEL_MAIN });
+  let intent = null;
+  for (const slot of order) {
+    try { intent = await detectMemoryIntent(text, slot.key, slot.label); if (intent) break; }
+    catch (e) { console.error(`[LISTEN] detect failed: ${e}`); }
+  }
+  if (intent?.action !== "store") return;
+  const facts = Array.isArray(intent.facts) ? intent.facts : [{ category: intent.category, value: intent.value }];
+  for (const fact of facts) {
+    if (!fact?.category || !fact?.value) continue;
+    const category = String(fact.category).toLowerCase().replace(/[^a-z0-9_]/g, "");
+    const value = String(fact.value).trim().toUpperCase().slice(0, 160);
+    if (category && value) await storeMemory(kv, userId, category, value);
+  }
+}
+
 // ── Main Handler ──────────────────────────────────────────────
 export default {
   async fetch(request, env, ctx) {
@@ -470,6 +520,13 @@ export default {
     const userId = typeof body.userId === "string" && body.userId.trim()
       ? body.userId.trim().toLowerCase()
       : "sammy";
+
+    // ── Listener-Modus: Sammys Nachrichten still mitlesen und Fakten speichern ──
+    // Antwortet sofort, die KI arbeitet im Hintergrund (ctx.waitUntil) und blockiert keine Riddle-Antworten.
+    if (body.mode === "listen") {
+      ctx.waitUntil(listenAndStore(env, userId, question).catch(e => console.error(`[LISTEN] ${e}`)));
+      return json({ ok: true }, 200);
+    }
 
     let suffix = "";
     const match = question.match(/\s*\+(\d+)\s*$/);
