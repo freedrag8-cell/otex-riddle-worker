@@ -205,6 +205,7 @@ Each slot has "options": candidate answers from the knowledge base, UPPERCASE ex
 - "live": true ONLY if the answer comes from the LIVE DATABASE. A live slot has exactly ONE option with p 100.
 - If a sub-question is not found: {"live":false,"options":[{"a":"UNKNOWN","p":0}]}
 Typos in the question are fine: match by meaning.
+Keep numbers and money amounts exactly as written in the knowledge base (e.g. 240M), do not convert them yourself.
 Output ONLY valid JSON, for example:
 {"slots":[{"live":true,"options":[{"a":"BRAZIL","p":100}]},{"live":false,"options":[{"a":"SAMMY","p":80},{"a":"SPYDERSAMMY","p":30}]},{"live":false,"options":[{"a":"UNKNOWN","p":0}]}]}
 MAIN DATABASE:
@@ -357,7 +358,14 @@ function normalizeSlots(parsed, memoryValues) {
     const kept = live
       ? [{ a: opts[0].a, p: 100 }]
       : opts.slice(0, MAX_OPTIONS_PER_SLOT).filter((o, i) => i === 0 || o.p >= MIN_ALT_PROB);
-    out.push({ live, options: kept });
+    // Zahlen-Varianten (240M → 240000000) als eigene Optionen direkt hinter dem Original
+    const withNums = [];
+    for (const o of kept) {
+      for (const v of numberVariants(o.a)) {
+        if (!withNums.some(x => x.a === v)) withNums.push({ a: v, p: v === o.a ? o.p : Math.max(0, o.p - 0.01) });
+      }
+    }
+    out.push({ live, options: withNums });
   }
   return out;
 }
@@ -386,6 +394,78 @@ function buildCombos(slots) {
     if (result.length >= MAX_COMBOS) break;
   }
   return result;
+}
+
+// ── Zahlen-/Geld-Formate ──────────────────────────────────────
+// 240M → zusätzlich 240000000 (und umgekehrt), damit beide Schreibweisen probiert werden.
+const MAX_TOTAL_ANSWERS = 8;   // höchstens so viele Antworten insgesamt (inkl. Zahlen-Varianten)
+const NUM_UNITS = { K: 3, THOUSAND: 3, M: 6, MIL: 6, MILLION: 6, B: 9, BIL: 9, BILLION: 9, T: 12, TRILLION: 12 };
+const NUM_ABBREV = [["T", 12n], ["B", 9n], ["M", 6n], ["K", 3n]];
+
+// Gibt den vollen Zahlenwert (BigInt) zurück oder null, wenn die Antwort kein Geldbetrag/keine Zahl mit Einheit ist.
+function parseMoney(ans) {
+  const m = String(ans).toUpperCase().replace(/[\s$]/g, "")
+    .match(/^(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?([A-Z]*)$/);
+  if (!m) return null;
+  const unit = m[3];
+  const intPart = m[1].replace(/,/g, "");
+  const frac = m[2] || "";
+  let exp = 0;
+  if (unit) {
+    if (!Object.prototype.hasOwnProperty.call(NUM_UNITS, unit)) return null;
+    exp = NUM_UNITS[unit];
+  } else if (frac) {
+    return null; // "1.5" ohne Einheit ist kein Geldbetrag
+  }
+  if (frac.length > exp) return null;
+  return BigInt(intPart + frac) * 10n ** BigInt(exp - frac.length);
+}
+
+// 240000000n → "240M", 1500000000n → "1.5B", 1234567n → null (nicht sauber kürzbar)
+function abbreviateMoney(v) {
+  for (const [sym, e] of NUM_ABBREV) {
+    const u = 10n ** e;
+    if (v < u) continue;
+    const scaled = v * 100n;
+    if (scaled % u !== 0n) continue;
+    const q = scaled / u;
+    const whole = q / 100n;
+    const fr = q % 100n;
+    const frStr = fr ? "." + String(fr).padStart(2, "0").replace(/0+$/, "") : "";
+    return whole.toString() + frStr + sym;
+  }
+  return null;
+}
+
+// "240M" → ["240M", "240000000"]; "240000000" → ["240000000", "240M"]; alles andere → [antwort]
+function numberVariants(ans) {
+  const out = [ans];
+  const v = parseMoney(ans);
+  if (v === null) return out;
+  const full = v.toString();
+  const ab = abbreviateMoney(v);
+  for (const x of [full, ab]) if (x && !out.includes(x)) out.push(x);
+  return out;
+}
+
+// Wendet numberVariants auf eine ganze Antwortliste an (Reihenfolge bleibt, Varianten direkt hinter dem Original).
+function expandAnswers(list, suffix) {
+  const seen = new Set();
+  const out = [];
+  for (const a of list) {
+    for (const v of numberVariants(a)) {
+      const full = v + (suffix || "");
+      if (seen.has(full)) continue;
+      seen.add(full);
+      out.push(full);
+    }
+  }
+  return out.slice(0, MAX_TOTAL_ANSWERS);
+}
+
+function replyAnswers(list, suffix, provider) {
+  const answers = expandAnswers(list, suffix);
+  return json({ answer: answers[0], answers, provider }, 200);
 }
 
 async function askGemini(question, prompt, apiKey, label, model, memoryValues) {
@@ -583,24 +663,23 @@ export default {
       const requested = memories.find(m =>
         !intent.category || m.category === String(intent.category).toLowerCase()
       );
-      if (requested) return json({ answer: requested.value + suffix, answers: [requested.value + suffix], provider: "temporary-memory" }, 200);
+      if (requested) return replyAnswers([requested.value], suffix, "temporary-memory");
     }
 
     const dbAnswer = await exactLookup(question);
-    if (dbAnswer) return json({ answer: dbAnswer + suffix, answers: [dbAnswer + suffix], provider: "database" }, 200);
+    if (dbAnswer) return replyAnswers([dbAnswer], suffix, "database");
 
     const fuzzyAnswer = await fuzzyLookup(question);
-    if (fuzzyAnswer) return json({ answer: fuzzyAnswer + suffix, answers: [fuzzyAnswer + suffix], provider: "database-fuzzy" }, 200);
+    if (fuzzyAnswer) return replyAnswers([fuzzyAnswer], suffix, "database-fuzzy");
 
     try {
       const result = await askAI(question, env, memoryFacts, memories.map(m => m.value));
-      const answers = result.answers.map(a => a + suffix);
-      return json({ answer: answers[0], answers, provider: result.provider }, 200);
+      return replyAnswers(result.answers, suffix, result.provider);
     } catch (err) {
       console.error(`[OTEX] AI failed: ${err}`);
       if (env.GITHUB_TOKEN) ctx.waitUntil(logUnknown(question, env.GITHUB_TOKEN));
       if (intent?.action === "query" && memories.length) {
-        return json({ answer: memories[0].value + suffix, answers: [memories[0].value + suffix], provider: "temporary-memory" }, 200);
+        return replyAnswers([memories[0].value], suffix, "temporary-memory");
       }
       return json({ error: "All providers failed", detail: String(err) }, 502);
     }
