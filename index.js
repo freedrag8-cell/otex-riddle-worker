@@ -238,6 +238,12 @@ async function resolvePart(db, text, memIdx, cheap) {
 // Memory-Antworten bleiben bei einer Antwort.
 const ALT_MIN = 0.5;
 const ALT_MAX = 2;
+const ALIAS_MAX_LEN = 24;   // lange Listen-Antworten (ARCABROS…PINEAPLINO) sind keine Aliase
+// Alias = eine Antwort steckt in der anderen UND beide sind ähnlich lang (höchstens 2,5×): SAMMY/SPYDERSAMMY, AUGUST/AUGUST2026
+function isAlias(a, b) {
+  const [s, l] = a.length <= b.length ? [a, b] : [b, a];
+  return l.length <= s.length * 2.5 && l.includes(s) && !/[;,]/.test(a + b);
+}
 function withAlts(db, text, r) {
   if (!r || r.via === "temporary-memory") return r;
   const exact = r.via === "database";
@@ -249,7 +255,7 @@ function withAlts(db, text, r) {
     if (x.cq < ALT_MIN) continue;
     const v = db.entries[x.i].val;
     if (have.has(v)) continue;
-    if (v.length >= 4 && prim.some(p => v.includes(p) || p.includes(v))) { alias.push(v); have.add(v); }
+    if (v.length >= 4 && v.length <= ALIAS_MAX_LEN && prim.some(p => isAlias(v, p))) { alias.push(v); have.add(v); }
     else if (!exact && x.ck >= ALT_MIN) { other.push(v); have.add(v); }
   }
   const extra = [...alias.slice(0, ALT_MAX), ...other].slice(0, ALT_MAX);
