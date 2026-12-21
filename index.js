@@ -148,7 +148,7 @@ function splitParts(q) {
   let s = String(q).trim();
   const marks = s.match(/(?:^|\s)\d{1,2}[.)]\s+/g);
   if (marks && marks.length >= 2) s = s.replace(/(?:^|\s)\d{1,2}[.)]\s+/g, "\n");
-  const parts = s.split(/[?\n;|]+|\.\s+(?=\S)|\s+and then\s+|\s*(?:->|→|=>)\s*/i).map(x => x.trim()).filter(x => x.length >= 2);
+  const parts = s.split(/[?\n;|]+|\.\s+(?=\S)|\s+and then\s+|\s+plus\s+|\s+\+\s+|\s*(?:->|→|=>)\s*/i).map(x => x.trim()).filter(x => x.length >= 2);
   return parts.length ? parts : [s];
 }
 // Spätere Teilfrage bezieht sich auf eine frühere ("it", "that brainrot", "its owner") → braucht echtes Schlussfolgern
@@ -160,6 +160,13 @@ function needsChaining(parts) {
 // ── Typo-Korrektur auf Wort-Ebene (nur gegen Wörter der DB) ───
 function correctToken(db, t) {
   if (db.df.has(t) || t.length < 5 || /\d/.test(t)) return t;
+  if (!db.corr) db.corr = new Map();
+  if (db.corr.has(t)) return db.corr.get(t);
+  const r = correctTokenRaw(db, t);
+  db.corr.set(t, r);
+  return r;
+}
+function correctTokenRaw(db, t) {
   const maxD = t.length >= 8 ? 2 : 1;
   let best = null, bd = maxD + 1, bdf = 0;
   for (const v of db.vocab) {
@@ -184,7 +191,7 @@ function queryTokens(db, text) {
 // ── Eine Frage deterministisch lösen (kein API-Aufruf) ────────
 // Reihenfolge: Live-Memory → exakt → normalisiert → ohne Leerzeichen → gleiche Wörter (Reihenfolge/Füllwörter egal, Typos ok) → Levenshtein
 // Rückgabe: { answers:[…], via, conf } oder null (unbekannt oder mehrdeutig)
-async function resolvePart(db, text, memIdx) {
+async function resolvePart(db, text, memIdx, cheap) {
   const q = text.toLowerCase().trim();
   const nq = normalizeQ(text);
   if (!nq) return null;
@@ -219,9 +226,68 @@ async function resolvePart(db, text, memIdx) {
     if (hit) { const r = pick(hit, "database-fuzzy", fixed ? 84 : 92); if (r) return r; }
   }
   // alter Levenshtein-Abgleich über die ganze Frage (nur bei längeren Fragen)
+  if (cheap) return null;
   const fz = fuzzyScan(db, nq);
   if (fz) return { answers: [fz], via: "database-fuzzy", conf: 80 };
   return null;
+}
+
+// Zusatzantworten wie früher die KI ("echter Name vs. Username"): andere DB-Antworten, die zur Frage passen.
+// 1) Alias-Verwandte: Antwort enthält die Hauptantwort oder steckt darin (SAMMY ↔ SPYDERSAMMY, AUGUST ↔ AUGUST2026).
+// 2) Nur bei nicht-exakten Treffern: die nächstbesten anderen Antworten (Frage + Eintrag müssen zu je ≥ 50 % übereinstimmen).
+// Memory-Antworten bleiben bei einer Antwort.
+const ALT_MIN = 0.5;
+const ALT_MAX = 2;
+function withAlts(db, text, r) {
+  if (!r || r.via === "temporary-memory") return r;
+  const exact = r.via === "database";
+  const { toks } = queryTokens(db, text);
+  const have = new Set(r.answers);
+  const prim = r.answers.filter(a => a.length >= 4);
+  const alias = [], other = [];
+  for (const x of scoreTokens(db, toks, 80)) {
+    if (x.cq < ALT_MIN) continue;
+    const v = db.entries[x.i].val;
+    if (have.has(v)) continue;
+    if (v.length >= 4 && prim.some(p => v.includes(p) || p.includes(v))) { alias.push(v); have.add(v); }
+    else if (!exact && x.ck >= ALT_MIN) { other.push(v); have.add(v); }
+  }
+  const extra = [...alias.slice(0, ALT_MAX), ...other].slice(0, ALT_MAX);
+  return extra.length ? { ...r, answers: [...r.answers, ...extra] } : r;
+}
+
+// Eine Teilfrage aus mehreren bekannten DB-Stücken zusammensetzen ("my name" + "reskin of festivora").
+// Jedes Stück muss mindestens 2 Wörter lang und einzeln sicher in der DB sein; alle Wörter müssen abgedeckt sein.
+async function segmentPart(db, text, memIdx) {
+  const words = text.trim().split(/\s+/);
+  if (words.length < 4 || words.length > 14) return null;
+  const memo = new Map();
+  const chunk = async (i, j) => {
+    const k = i + "-" + j;
+    if (!memo.has(k)) {
+      const r = await resolvePart(db, words.slice(i, j).join(" "), memIdx, true);
+      memo.set(k, r && r.answers.length ? r : null);
+    }
+    return memo.get(k);
+  };
+  const best = new Array(words.length + 1).fill(undefined);
+  best[words.length] = [];
+  for (let i = words.length - 2; i >= 0; i--) {
+    for (let j = words.length; j >= i + 2; j--) {
+      if (best[j] === undefined) continue;
+      const r = await chunk(i, j);
+      if (!r) continue;
+      const cand = [r, ...best[j]];
+      if (best[i] === undefined || cand.length < best[i].length) best[i] = cand;
+    }
+  }
+  const segs = best[0];
+  if (!segs || segs.length < 2) return null;
+  return {
+    answers: buildCombos(segs.map(x => ({ live: false, options: x.answers.slice(0, 2).map((a, i) => ({ a, p: i === 0 ? 100 : 30 })) }))),
+    via: "database-fuzzy",
+    conf: Math.round(Math.min(...segs.map(x => x.conf)) * 0.9),
+  };
 }
 
 function fuzzyScan(db, q) {
@@ -248,12 +314,12 @@ async function resolveParts(db, question, memIdx) {
   const slots = [];
   let conf = 100, via = "database", anyFuzzy = false;
   for (const p of parts) {
-    const r = await resolvePart(db, p, memIdx);
+    const r = withAlts(db, p, (await resolvePart(db, p, memIdx)) || (await segmentPart(db, p, memIdx)));
     if (!r) return null;
     conf = Math.min(conf, r.conf);
     if (r.via !== "database") anyFuzzy = true;
     if (r.via === "temporary-memory") via = "temporary-memory";
-    slots.push({ live: false, options: r.answers.slice(0, 2).map((a, i) => ({ a, p: i === 0 ? 100 : 30 })) });
+    slots.push({ live: false, options: r.answers.slice(0, 3).map((a, i) => ({ a, p: i === 0 ? 100 : 30 })) });
   }
   if (anyFuzzy && via === "database") via = "database-fuzzy";
   return { answers: buildCombos(slots), via, conf };
@@ -1025,7 +1091,7 @@ export default {
     try {
       db = await loadDB();
       const memIdx = buildMemoryIndex(memories);
-      const direct = await resolvePart(db, question, memIdx) || await resolveParts(db, question, memIdx);
+      const direct = withAlts(db, question, await resolvePart(db, question, memIdx)) || await resolveParts(db, question, memIdx);
       if (direct) return replyAnswers(direct.answers, suffix, direct.via, direct.conf);
     } catch (e) {
       console.error(`[OTEX] direct lookup error: ${e}`);
