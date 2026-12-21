@@ -2,6 +2,8 @@
 // 1 vollständige DB — Gemini 1 (Haupt) + Gemini 2 (Backup) + Unknown Logger
 // + Temporärer KI-Speicher (2h, Cloudflare KV: TEMP_MEMORY)
 // Gespeicherte Infos werden als Zusatz-Einträge direkt in den AI-Prompt eingefügt.
+// v2: DB-Index (Wort-Abgleich, Typos, Teilfragen) → viele Fragen ohne KI; KI bekommt nur passende DB-Einträge,
+//     Antworten werden gegen die DB geprüft + kalibriert; volle DB nur als Eskalation.
 
 const REPO_BASE = "https://raw.githubusercontent.com/freedrag8-cell/otex-riddle-worker/refs/heads/main";
 const DATABASE_URL = `${REPO_BASE}/db.txt`;
@@ -19,7 +21,6 @@ const GEMINI_MODEL_BACKUP = "gemini-3.6-flash";
 // ── Memory TTL ────────────────────────────────────────────────
 const MEMORY_TTL_SECONDS = 60 * 60 * 2;
 const MEMORY_TTL_MS      = MEMORY_TTL_SECONDS * 1000;
-const MEMORY_CATEGORY    = "location";
 
 // ── DB Cache ──────────────────────────────────────────────────
 const DB_CACHE_MS = 5 * 60 * 1000;
@@ -27,38 +28,92 @@ let dbCache = null;
 
 async function loadDB() {
   if (dbCache && Date.now() - dbCache.loadedAt < DB_CACHE_MS) return dbCache;
-  const resp = await fetch(DATABASE_URL);
-  if (!resp.ok) {
+  let text;
+  try {
+    const resp = await fetch(DATABASE_URL);
+    if (!resp.ok) throw new Error(`DB fetch failed: ${resp.status}`);
+    text = await resp.text();
+  } catch (e) {
     if (dbCache) return dbCache;
-    throw new Error(`DB fetch failed: ${resp.status}`);
+    throw e;
   }
-  const text = await resp.text();
-  const map = new Map();
+  // Unveränderte DB → Index nicht neu bauen (spart CPU)
+  if (dbCache && dbCache.text === text) { dbCache.loadedAt = Date.now(); return dbCache; }
+  dbCache = buildDB(text);
+  return dbCache;
+}
+
+// ── Semantik: Tokens, Stopwörter, Stemming ───────────────────
+const STOPWORDS = new Set(["what","which","is","are","was","were","the","a","an","of","in","on","at","to","for","did","does","do","this","that","it","its","and","please","pls","tell","whats"]);
+const TOKEN_ALIAS = { whos: ["who"], wheres: ["where"], hows: ["how"], im: ["i", "am"] };
+
+function stemTok(w) {
+  if (/\d/.test(w)) return w;
+  if (w.length > 4) {
+    if (w.endsWith("ing") && w.length > 5) w = w.slice(0, -3);
+    else if (w.endsWith("ed")) w = w.slice(0, -2);
+    else if (w.endsWith("ies")) w = w.slice(0, -3) + "y";
+    else if (w.endsWith("es") && w.length > 5) w = w.slice(0, -2);
+    else if (w.endsWith("s") && !w.endsWith("ss")) w = w.slice(0, -1);
+  }
+  if (w.length > 3 && w.endsWith("e")) w = w.slice(0, -1);
+  return w;
+}
+
+// "Release month of Orchidox" → ["releas","month","orchidox"] (Stopwörter weg, gestemmt, eindeutig)
+function tokenize(s) {
+  const out = [];
+  for (const raw of normalizeQ(s).split(" ")) {
+    if (!raw) continue;
+    for (const w of (TOKEN_ALIAS[raw] || [raw])) {
+      if (STOPWORDS.has(w)) continue;
+      const t = stemTok(w);
+      if (t && !out.includes(t)) out.push(t);
+    }
+  }
+  return out;
+}
+
+const compactVal = v => String(v).toUpperCase().replace(/[\s_\-,$]/g, "");
+const compactQ = s => normalizeQ(s).replace(/\s/g, "");
+
+function buildDB(text) {
+  const map = new Map();        // key → letzter Wert (wie bisher)
+  const multi = new Map();      // key → alle verschiedenen Werte (neuester zuletzt)
   const entries = [];
+  const seen = new Set();
   for (const line of text.split("\n")) {
     const eq = line.indexOf("=");
     if (eq === -1) continue;
     const key = line.slice(0, eq).trim().toLowerCase();
     const val = line.slice(eq + 1).trim().toUpperCase();
-    if (key && val) {
-      map.set(key, val);
-      entries.push({ nkey: normalizeQ(key), val });
-    }
+    if (!key || !val) continue;
+    map.set(key, val);
+    let arr = multi.get(key);
+    if (!arr) multi.set(key, arr = []);
+    const at = arr.indexOf(val);
+    if (at !== -1) arr.splice(at, 1);
+    arr.push(val);
+    const sig = key + "\u0000" + val;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    const nkey = normalizeQ(key);
+    entries.push({ key, val, nkey, line: `${key} = ${val}`, toks: tokenize(key), kW: 0 });
   }
-  dbCache = { text, map, entries, loadedAt: Date.now() };
-  return dbCache;
-}
-
-// ── Exakter Lookup ────────────────────────────────────────────
-async function exactLookup(question) {
-  const q = question.toLowerCase().trim();
-  try {
-    const entry = await loadDB();
-    if (entry.map.has(q)) return entry.map.get(q);
-  } catch (e) {
-    console.error(`[OTEX] exactLookup error: ${e}`);
-  }
-  return null;
+  const df = new Map(), index = new Map();
+  const byNKey = new Map(), bySKey = new Map(), byCKey = new Map(), valueSet = new Map();
+  const push = (m, k, i) => { let a = m.get(k); if (!a) m.set(k, a = []); a.push(i); };
+  entries.forEach((e, i) => {
+    e.tset = new Set(e.toks);
+    for (const t of e.tset) { df.set(t, (df.get(t) || 0) + 1); push(index, t, i); }
+    push(byNKey, e.nkey, i);
+    if (e.toks.length) push(bySKey, e.toks.slice().sort().join(" "), i);
+    push(byCKey, compactQ(e.key), i);
+    valueSet.set(compactVal(e.val), e.val);
+  });
+  const n = entries.length || 1;
+  for (const e of entries) for (const t of e.tset) e.kW += Math.log(1 + n / df.get(t));
+  return { text, map, multi, entries, df, index, byNKey, bySKey, byCKey, valueSet, vocab: [...df.keys()], n, loadedAt: Date.now() };
 }
 
 function normalizeQ(s) {
@@ -88,33 +143,197 @@ function levenshtein(a, b, maxDist) {
   return prev[b.length];
 }
 
-async function fuzzyLookup(question) {
-  try {
-    const entry = await loadDB();
-    const q = normalizeQ(question);
-    if (!q) return null;
-    const allowFuzzy = q.length >= 8;
-    const candidates = [];
-    for (const e of entry.entries) {
-      const maxLen = Math.max(q.length, e.nkey.length);
-      const maxDist = allowFuzzy ? Math.floor(maxLen * 0.15) : 0;
-      const d = levenshtein(q, e.nkey, maxDist);
-      if (d <= maxDist) candidates.push({ d, val: e.val, key: e.nkey });
-    }
-    if (!candidates.length) return null;
-    candidates.sort((x, y) => x.d - y.d);
-    const best = candidates[0];
-    const rival = candidates.find(c => c.val !== best.val);
-    if (rival && rival.d - best.d < 1) return null;
-    return best.val;
-  } catch (e) {
-    console.error(`[FUZZY] error: ${e}`);
-    return null;
+// ── Teilfragen ────────────────────────────────────────────────
+function splitParts(q) {
+  let s = String(q).trim();
+  const marks = s.match(/(?:^|\s)\d{1,2}[.)]\s+/g);
+  if (marks && marks.length >= 2) s = s.replace(/(?:^|\s)\d{1,2}[.)]\s+/g, "\n");
+  const parts = s.split(/[?\n;|]+|\.\s+(?=\S)|\s+and then\s+|\s*(?:->|→|=>)\s*/i).map(x => x.trim()).filter(x => x.length >= 2);
+  return parts.length ? parts : [s];
+}
+// Spätere Teilfrage bezieht sich auf eine frühere ("it", "that brainrot", "its owner") → braucht echtes Schlussfolgern
+const REF_RE = /\b(it|its|that|this|those|these|he|she|they|them|their|previous|above|former|latter|same|answer)\b/i;
+function needsChaining(parts) {
+  return parts.length > 1 && parts.slice(1).some(p => REF_RE.test(p));
+}
+
+// ── Typo-Korrektur auf Wort-Ebene (nur gegen Wörter der DB) ───
+function correctToken(db, t) {
+  if (db.df.has(t) || t.length < 5 || /\d/.test(t)) return t;
+  const maxD = t.length >= 8 ? 2 : 1;
+  let best = null, bd = maxD + 1, bdf = 0;
+  for (const v of db.vocab) {
+    if (Math.abs(v.length - t.length) > maxD) continue;
+    const d = levenshtein(t, v, maxD);
+    const f = db.df.get(v);
+    if (d < bd || (d === bd && f > bdf)) { best = v; bd = d; bdf = f; }
   }
+  return best && bd <= maxD ? best : t;
+}
+function queryTokens(db, text) {
+  const out = [];
+  let fixed = false;
+  for (const t of tokenize(text)) {
+    const c = correctToken(db, t);
+    if (c !== t) fixed = true;
+    if (!out.includes(c)) out.push(c);
+  }
+  return { toks: out, fixed };
+}
+
+// ── Eine Frage deterministisch lösen (kein API-Aufruf) ────────
+// Reihenfolge: Live-Memory → exakt → normalisiert → ohne Leerzeichen → gleiche Wörter (Reihenfolge/Füllwörter egal, Typos ok) → Levenshtein
+// Rückgabe: { answers:[…], via, conf } oder null (unbekannt oder mehrdeutig)
+async function resolvePart(db, text, memIdx) {
+  const q = text.toLowerCase().trim();
+  const nq = normalizeQ(text);
+  if (!nq) return null;
+  const { toks, fixed } = queryTokens(db, text);
+  const skey = toks.slice().sort().join(" ");
+
+  if (memIdx) {
+    const m = memIdx.byN.get(nq) || (toks.length >= 2 ? memIdx.byS.get(skey) : null);
+    if (m) return { answers: [m], via: "temporary-memory", conf: 100 };
+  }
+  if (db.multi.has(q)) return { answers: db.multi.get(q).slice().reverse(), via: "database", conf: 100 };
+
+  const valsOf = idxs => {
+    const nkeys = new Set(idxs.map(i => db.entries[i].nkey));
+    const vals = [...new Set(idxs.map(i => db.entries[i].val))];
+    return { nkeys, vals };
+  };
+  const pick = (idxs, via, conf) => {
+    const { nkeys, vals } = valsOf(idxs);
+    if (vals.length > 1 && nkeys.size > 1) return null;           // verschiedene Fragen, verschiedene Antworten → mehrdeutig
+    const answers = vals.length > 1
+      ? (db.multi.get(db.entries[idxs[0]].key) || vals).slice().reverse()
+      : vals;
+    return { answers, via, conf };
+  };
+  let hit = db.byNKey.get(nq);
+  if (hit) return pick(hit, "database-fuzzy", 97);
+  hit = db.byCKey.get(compactQ(text));
+  if (hit) return pick(hit, "database-fuzzy", 95);
+  if (toks.length >= 2) {
+    hit = db.bySKey.get(skey);
+    if (hit) { const r = pick(hit, "database-fuzzy", fixed ? 84 : 92); if (r) return r; }
+  }
+  // alter Levenshtein-Abgleich über die ganze Frage (nur bei längeren Fragen)
+  const fz = fuzzyScan(db, nq);
+  if (fz) return { answers: [fz], via: "database-fuzzy", conf: 80 };
+  return null;
+}
+
+function fuzzyScan(db, q) {
+  const allowFuzzy = q.length >= 8;
+  const candidates = [];
+  for (const e of db.entries) {
+    const maxLen = Math.max(q.length, e.nkey.length);
+    const maxDist = allowFuzzy ? Math.floor(maxLen * 0.15) : 0;
+    const d = levenshtein(q, e.nkey, maxDist);
+    if (d <= maxDist) candidates.push({ d, val: e.val });
+  }
+  if (!candidates.length) return null;
+  candidates.sort((x, y) => x.d - y.d);
+  const best = candidates[0];
+  const rival = candidates.find(c => c.val !== best.val);
+  if (rival && rival.d - best.d < 1) return null;
+  return best.val;
+}
+
+// Mehrere Teilfragen: nur wenn JEDE einzeln sicher gelöst ist (und keine sich auf eine andere bezieht)
+async function resolveParts(db, question, memIdx) {
+  const parts = splitParts(question);
+  if (parts.length < 2 || needsChaining(parts)) return null;
+  const slots = [];
+  let conf = 100, via = "database", anyFuzzy = false;
+  for (const p of parts) {
+    const r = await resolvePart(db, p, memIdx);
+    if (!r) return null;
+    conf = Math.min(conf, r.conf);
+    if (r.via !== "database") anyFuzzy = true;
+    if (r.via === "temporary-memory") via = "temporary-memory";
+    slots.push({ live: false, options: r.answers.slice(0, 2).map((a, i) => ({ a, p: i === 0 ? 100 : 30 })) });
+  }
+  if (anyFuzzy && via === "database") via = "database-fuzzy";
+  return { answers: buildCombos(slots), via, conf };
+}
+
+// ── Retrieval: nur die passenden DB-Einträge in den Prompt ────
+const POSTING_MAX = 1500;     // Wörter, die in mehr Einträgen vorkommen, zählen nur als Zusatz
+const STRONG_CK   = 0.6;      // so viel vom Eintrags-Schlüssel muss von der Frage abgedeckt sein
+const SUBSET_CAP  = 220;      // höchstens so viele Einträge im Prompt
+
+function idfOf(db, t) {
+  const f = db.df.get(t);
+  return Math.log(1 + db.n / (f || 1));
+}
+
+function scoreTokens(db, toks, limit) {
+  if (!toks.length) return [];
+  let qW = 0;
+  const common = [], acc = new Map();
+  for (const t of toks) {
+    const w = idfOf(db, t);
+    qW += w;
+    const post = db.index.get(t);
+    if (!post) continue;
+    if (post.length > POSTING_MAX) { common.push([t, w]); continue; }
+    for (const i of post) acc.set(i, (acc.get(i) || 0) + w);
+  }
+  const out = [];
+  for (const [i, s0] of acc) {
+    const e = db.entries[i];
+    let shared = s0;
+    for (const [t, w] of common) if (e.tset.has(t)) shared += w;
+    const cq = shared / qW, ck = shared / e.kW;
+    out.push({ i, cq, ck, r: 0.6 * ck + 0.4 * cq });
+  }
+  out.sort((a, b) => b.r - a.r);
+  return out.slice(0, limit);
+}
+
+// Liefert den Prompt-Ausschnitt, die Stärke der Treffer und Belege (Support) pro Antwortwert
+function retrieveFor(db, question) {
+  const parts = splitParts(question);
+  const lists = [];
+  let strong = true, any = false;
+  const whole = queryTokens(db, question).toks;
+  const wholeList = scoreTokens(db, whole, 400);
+  for (const p of parts.length > 1 ? parts : [question]) {
+    const { toks } = queryTokens(db, p);
+    if (!toks.length) continue;
+    any = true;
+    const l = scoreTokens(db, toks, 60);
+    lists.push(l);
+    if (!l.some(x => x.ck >= STRONG_CK)) strong = false;
+  }
+  // Support-Tabelle: bester Score je Antwortwert (aus der Gesamtfrage)
+  const support = new Map();
+  for (const x of wholeList) {
+    const c = compactVal(db.entries[x.i].val);
+    if (!(support.get(c) >= x.ck)) support.set(c, x.ck);
+  }
+  // Ausschnitt: jede Teilfrage bekommt ihre besten Treffer, dann Auffüllen mit den besten der Gesamtfrage
+  const chosen = [], have = new Set();
+  const add = x => {
+    if (have.has(x.i) || chosen.length >= SUBSET_CAP) return;
+    have.add(x.i); chosen.push(x.i);
+    const e = db.entries[x.i];
+    for (const j of db.byNKey.get(e.nkey) || []) if (!have.has(j) && chosen.length < SUBSET_CAP + 20) { have.add(j); chosen.push(j); }
+  };
+  for (let k = 0; k < 40; k++) for (const l of lists) if (l[k]) add(l[k]);
+  for (const x of wholeList) add(x);
+  const useSubset = any && strong && !needsChaining(parts) && chosen.length > 0;
+  return {
+    parts, useSubset, support,
+    text: chosen.map(i => db.entries[i].line).join("\n"),
+    nearest: wholeList.slice(0, 2).filter(x => x.ck >= 0.3).map(x => db.entries[x.i].line),
+  };
 }
 
 // ── GitHub Unknown Logger ─────────────────────────────────────
-async function logUnknown(question, token) {
+async function logUnknown(question, token, note) {
   if (!token) return;
   try {
     const apiBase = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${GITHUB_FILE}`;
@@ -136,9 +355,10 @@ async function logUnknown(question, token) {
     const questionLower = question.toLowerCase().trim();
     if (lines.some(l => l.toLowerCase().includes(questionLower))) return;
     const timestamp = new Date().toISOString().slice(0, 10);
+    const tail = note ? ` || ${String(note).replace(/\s+/g, " ").slice(0, 300)}` : "";
     const newContent = currentContent
-      ? currentContent.trimEnd() + `\n${timestamp} | ${question}\n`
-      : `${timestamp} | ${question}\n`;
+      ? currentContent.trimEnd() + `\n${timestamp} | ${question}${tail}\n`
+      : `${timestamp} | ${question}${tail}\n`;
     const body = {
       message: `log: unknown "${question.slice(0, 50)}"`,
       content: btoa(unescape(encodeURIComponent(newContent))),
@@ -162,55 +382,82 @@ async function logUnknown(question, token) {
 }
 
 // ── Memory → Zusatz-Einträge ──────────────────────────────────
-function memoryPhrasings(value, category) {
-  if (category === "plans") {
-    return [
-      `what is sammy trying to bring back = ${value}`,
-      `what is sammy trying to do = ${value}`,
-      `what is sammy working on = ${value}`,
-      `what is he trying to bring back = ${value}`,
-      `what is he working on = ${value}`,
-      `what is sammy fixing = ${value}`,
-      `what is being brought back = ${value}`,
-    ];
+// Jede Kategorie bekommt nur ihre eigenen Fragen (vorher bekam z.B. "device" die Standort-Fragen → Widersprüche).
+const LOCATION_Q = ["where am i", "where am i going", "where are you", "where is sammy", "where is sammy going", "where is he", "what is my location", "what is sammys location"];
+function memoryQuestions(category, hasLocation) {
+  switch (category) {
+    case "plans":
+      return ["what is sammy trying to bring back", "what is sammy trying to do", "what is sammy working on", "what is he trying to bring back", "what is he working on", "what is sammy fixing", "what is being brought back"];
+    case "location":
+      return LOCATION_Q;
+    case "destination":
+      // ohne bekannten Standort gilt das Ziel auch als Antwort auf Standort-Fragen
+      return ["where am i going", "where are you going", "where is sammy going", "where is he going", "what is my destination", "what is sammys destination"].concat(hasLocation ? [] : LOCATION_Q);
+    case "device":
+      return ["what device am i on", "what device am i using", "what am i on", "what am i using", "what device is sammy on", "what device is he on", "what device is sammy using"];
+    case "currentlywatching":
+    case "currently_watching":
+      return ["what am i watching", "what are you watching", "what is sammy watching", "what is he watching", "what am i currently watching"];
+    default: {
+      const c = String(category).replace(/_/g, " ");
+      return [`what is my ${c}`, `what is sammys ${c}`];
+    }
   }
-  return [
-    `where am i = ${value}`,
-    `where am i going = ${value}`,
-    `where are you = ${value}`,
-    `where is sammy = ${value}`,
-    `where is sammy going = ${value}`,
-    `where is he = ${value}`,
-    `what is my location = ${value}`,
-    `what is sammys location = ${value}`,
-  ];
 }
 
+function memoryPhrasings(value, category, hasLocation) {
+  return memoryQuestions(category, hasLocation).map(q => `${q} = ${value}`);
+}
+
+// memories: neueste zuerst. Bei gleicher Frage gewinnt der erste Eintrag.
 function buildMemoryFacts(memories) {
   if (!memories.length) return "";
+  const hasLocation = memories.some(m => m.category === "location");
   const lines = [];
-  for (const m of memories) lines.push(...memoryPhrasings(m.value, m.category));
+  for (const m of memories) lines.push(...memoryPhrasings(m.value, m.category, hasLocation));
   return "\n" + lines.join("\n");
 }
 
+// Index für den direkten Abgleich ohne KI: normalisierte Frage / Wortmenge → Wert
+function buildMemoryIndex(memories) {
+  if (!memories.length) return null;
+  const byN = new Map(), byS = new Map();
+  const hasLocation = memories.some(m => m.category === "location");
+  for (const m of memories) {
+    for (const q of memoryQuestions(m.category, hasLocation)) {
+      const n = normalizeQ(q);
+      if (!byN.has(n)) byN.set(n, m.value);
+      const sk = tokenize(q).sort().join(" ");
+      if (!byS.has(sk)) byS.set(sk, m.value);
+    }
+  }
+  return { byN, byS };
+}
+
 // ── System Prompt ─────────────────────────────────────────────
-function buildPrompt(dbText, memoryFacts) {
-  return `You are a lookup tool for the Roblox game "Steal a Brainrot".
-You have access to ONLY the following knowledge base.
-Use ONLY these sources of truth. Never guess or invent answers.
+// kbLabel: "KNOWLEDGE BASE" (volle DB) oder Ausschnitt der passendsten Einträge
+function buildPrompt(dbText, memoryFacts, subset) {
+  return `You are a lookup and reasoning tool for the Roblox game "Steal a Brainrot" (riddles by Sammy).
+Use ONLY the knowledge base (KB) below. Never guess or invent answers: every answer must be a value stored in the KB.
 The question may contain several sub-questions chained together. Output exactly one slot per sub-question, in the same order.
-Each slot has "options": candidate answers from the knowledge base, UPPERCASE exactly as stored, best match first.
-- "p" = chance (0-100) that this option is exactly what the riddle wants. The first option is your best match.
-- Add extra options ONLY if they come from the knowledge base and could plausibly fit (e.g. real name vs. username). Max 3 options per slot. Never invent options. If only one answer makes sense, give one option.
+Each slot has "options": candidate answers from the KB, UPPERCASE exactly as stored, best match first.
+Reasoning rules:
+- Match by meaning, not wording: typos, word order, filler words and different phrasing of the same question are fine.
+- Combine clues: if several clues describe one thing, pick the entry that fits ALL of them. A later sub-question may refer to an earlier answer ("it", "that brainrot"): resolve the earlier answer first, then look up the later one with it.
+- You may chain facts from several KB entries, but every step must be stored in the KB. Use no outside knowledge.
+- If clues contradict each other, or two KB entries answer the same question differently, list both as options and give lower p.
+Fields:
+- "k" = the KB question text (left of "=") the option comes from, copied exactly. Omit k if the answer was inferred over several entries.
+- "p" = chance (0-100) that this option is exactly what the riddle wants. Options of one slot exclude each other, so their p should add up to at most 100.
+- Extra options ONLY if they come from the KB and could plausibly fit (e.g. real name vs. username). Max 3 per slot. If only one answer makes sense, give one option.
 - "live": true ONLY if the answer comes from the LIVE DATABASE. A live slot has exactly ONE option with p 100.
-- If a sub-question is not found: {"live":false,"options":[{"a":"UNKNOWN","p":0}]}
-Typos in the question are fine: match by meaning.
-Keep numbers and money amounts exactly as written in the knowledge base (e.g. 240M), do not convert them yourself.
+- If a sub-question cannot be answered from the KB: {"live":false,"options":[{"a":"UNKNOWN","p":0}],"need":"max 8 words: which fact is missing"}
+Keep numbers and money amounts exactly as written in the KB (e.g. 240M), do not convert them yourself.
 Output ONLY valid JSON, for example:
-{"slots":[{"live":true,"options":[{"a":"BRAZIL","p":100}]},{"live":false,"options":[{"a":"SAMMY","p":80},{"a":"SPYDERSAMMY","p":30}]},{"live":false,"options":[{"a":"UNKNOWN","p":0}]}]}
-MAIN DATABASE:
+{"slots":[{"live":true,"options":[{"a":"BRAZIL","p":100}]},{"live":false,"options":[{"a":"SAMMY","k":"who made the game","p":80},{"a":"SPYDERSAMMY","k":"youtube name of the owner","p":30}]},{"live":false,"options":[{"a":"UNKNOWN","p":0}],"need":"release date of that brainrot"}]}
+${subset ? "KNOWLEDGE BASE (the entries most relevant to this question):" : "MAIN DATABASE:"}
 ${dbText}
-${memoryFacts ? `LIVE DATABASE (wins over MAIN DATABASE for the same question):\n${memoryFacts}` : ""}`;
+${memoryFacts ? `LIVE DATABASE (wins over the KB for the same question; if the same question appears twice, the first line wins):\n${memoryFacts}` : ""}`;
 }
 
 // ── Memory System Prompt ──────────────────────────────────────
@@ -281,6 +528,14 @@ async function storeMemory(kv, userId, category, value) {
       createdAt: now,
       expiresAt: now + MEMORY_TTL_MS
     }), { expirationTtl: MEMORY_TTL_SECONDS });
+    // Angekommen: ist der neue Standort das gespeicherte Ziel, ist das Ziel erledigt (sonst widersprechen sich beide)
+    if (category === "location") {
+      try {
+        const dKey = `mem:${userId}:destination`;
+        const d = JSON.parse((await kv.get(dKey)) || "null");
+        if (d && String(d.value) === String(value)) await kv.delete(dKey);
+      } catch {}
+    }
     return true;
   } catch (e) {
     console.error(`[MEMORY] store error: ${e}`);
@@ -293,18 +548,17 @@ async function getAllMemories(kv, userId) {
   try {
     const prefix = `mem:${userId}:`;
     const list = await kv.list({ prefix });
-    const out = [];
-    for (const item of list.keys) {
+    const rows = await Promise.all(list.keys.map(async item => {
       const raw = await kv.get(item.name);
-      if (!raw) continue;
+      if (!raw) return null;
       const entry = JSON.parse(raw);
       if (!entry.expiresAt || Date.now() > entry.expiresAt) {
         await kv.delete(item.name).catch(() => {});
-        continue;
+        return null;
       }
-      out.push({ category: item.name.slice(prefix.length), value: entry.value });
-    }
-    return out;
+      return { category: item.name.slice(prefix.length), value: entry.value, createdAt: entry.createdAt || 0 };
+    }));
+    return rows.filter(Boolean).sort((x, y) => y.createdAt - x.createdAt);
   } catch (e) {
     console.error(`[MEMORY] read error: ${e}`);
     return [];
@@ -325,10 +579,62 @@ const MAX_COMBOS           = 6;   // höchstens so viele Antworten pro Riddle zu
 const MAX_OPTIONS_PER_SLOT = 3;   // höchstens so viele Kandidaten pro Teilfrage
 const MIN_ALT_PROB         = 15;  // Alternativen unter dieser Wahrscheinlichkeit (%) werden verworfen
 
+// Bringt eine Antwort der AI auf die gespeicherte Schreibweise. null = nicht in DB/Memory → erfunden → verwerfen.
+function canonicalAnswer(db, a, memMap) {
+  const tryOne = v => {
+    const c = compactVal(v);
+    if (memMap.has(c)) return memMap.get(c);
+    if (db.valueSet.has(c)) return db.valueSet.get(c);
+    return null;
+  };
+  let r = tryOne(a);
+  if (r) return r;
+  if (parseMoney(a) !== null) {
+    for (const v of numberVariants(a)) { r = tryOne(v); if (r) return r; }
+  }
+  return null;
+}
+
+// Prüft + kalibriert die Kandidaten eines Slots:
+// 1) erfundene Antworten raus  2) p = Mischung aus AI-Angabe und Beleg in der DB  3) Optionen schließen sich aus → Summe ≤ 100
+function calibrateOptions(opts, ctx, memMap) {
+  const merged = new Map();
+  for (const o of opts) {
+    const canon = canonicalAnswer(ctx.db, o.a, memMap);
+    if (!canon) { ctx.rejected.push(o.a); continue; }
+    let e;
+    const cv = compactVal(canon);
+    let grounded = false;
+    if (o.k) {
+      for (const i of ctx.db.byNKey.get(normalizeQ(o.k)) || []) {
+        if (compactVal(ctx.db.entries[i].val) === cv) { grounded = true; break; }
+      }
+    }
+    if (memMap.has(cv)) e = 0.95;
+    else if (grounded) e = 0.95;
+    else e = ctx.support.has(cv) ? Math.min(0.9, ctx.support.get(cv)) : 0.3;
+    const p = 100 * (0.55 * (o.p / 100) + 0.45 * e);
+    if (!merged.has(canon) || merged.get(canon) < p) merged.set(canon, p);
+  }
+  let list = [...merged].map(([a, p]) => ({ a, p }));
+  const sum = list.reduce((t, x) => t + x.p, 0);
+  if (sum > 100) list = list.map(x => ({ a: x.a, p: x.p * 100 / sum }));
+  return list.map(x => ({ a: x.a, p: Math.round(x.p * 10) / 10 }));
+}
+
+function slotsConfidence(slots, unknown) {
+  if (!slots.length) return 0;
+  let c = 1;
+  for (const s of slots) if (!s.live) c *= s.options[0].p / 100;
+  const total = slots.length + (unknown || 0);
+  return Math.round(100 * c * Math.pow(slots.length / total, 2));
+}
+
 // Wandelt die AI-Antwort in Slots um: [{ live, options:[{a,p}] }]
-// Teilfragen mit UNKNOWN fallen weg. Live-Slots bekommen genau EINE Option.
-function normalizeSlots(parsed, memoryValues) {
-  const memSet = new Set((memoryValues || []).map(v => String(v).toUpperCase()));
+// Teilfragen mit UNKNOWN fallen weg (zählen aber in slots.unknown / slots.needs). Live-Slots bekommen genau EINE Option.
+// ctx (optional): { db, support, rejected } → Antworten prüfen und Wahrscheinlichkeiten kalibrieren.
+function normalizeSlots(parsed, memoryValues, ctx) {
+  const memMap = new Map((memoryValues || []).map(v => [compactVal(v), String(v).toUpperCase()]));
   let rawSlots = [];
   if (Array.isArray(parsed.slots)) {
     rawSlots = parsed.slots;
@@ -338,9 +644,11 @@ function normalizeSlots(parsed, memoryValues) {
   }
 
   const out = [];
+  out.unknown = 0;
+  out.needs = [];
   for (const s of rawSlots) {
     const rawOpts = Array.isArray(s?.options) ? s.options : (typeof s === "string" ? [{ a: s, p: 100 }] : []);
-    const opts = [];
+    let opts = [];
     for (const o of rawOpts) {
       const a = typeof o === "string" ? o : o?.a;
       if (typeof a !== "string") continue;
@@ -348,13 +656,21 @@ function normalizeSlots(parsed, memoryValues) {
       if (!ans || ans === "UNKNOWN") continue;
       let p = typeof o === "object" ? Number(o.p) : 100;
       if (!Number.isFinite(p)) p = 50;
-      opts.push({ a: ans, p: Math.max(0, Math.min(100, p)) });
+      opts.push({ a: ans, p: Math.max(0, Math.min(100, p)), k: typeof o?.k === "string" ? o.k : "" });
     }
-    if (!opts.length) continue;
+    const aiLive = s?.live === true;
+    if (opts.length && ctx && !(aiLive && opts.length === 1 && memMap.has(compactVal(opts[0].a)))) {
+      opts = calibrateOptions(opts, ctx, memMap);
+    }
+    if (!opts.length) {
+      out.unknown++;
+      if (typeof s?.need === "string" && s.need.trim()) out.needs.push(s.need.trim().slice(0, 80));
+      continue;
+    }
     opts.sort((x, y) => y.p - x.p);
 
     // Live-Antwort: von der AI markiert ODER die beste Option ist ein gespeicherter Memory-Wert
-    const live = s?.live === true || memSet.has(opts[0].a);
+    const live = aiLive || memMap.has(compactVal(opts[0].a));
     const kept = live
       ? [{ a: opts[0].a, p: 100 }]
       : opts.slice(0, MAX_OPTIONS_PER_SLOT).filter((o, i) => i === 0 || o.p >= MIN_ALT_PROB);
@@ -463,12 +779,14 @@ function expandAnswers(list, suffix) {
   return out.slice(0, MAX_TOTAL_ANSWERS);
 }
 
-function replyAnswers(list, suffix, provider) {
+function replyAnswers(list, suffix, provider, confidence) {
   const answers = expandAnswers(list, suffix);
-  return json({ answer: answers[0], answers, provider }, 200);
+  const body = { answer: answers[0], answers, provider };
+  if (Number.isFinite(confidence)) body.confidence = Math.max(0, Math.min(100, Math.round(confidence)));
+  return json(body, 200);
 }
 
-async function askGemini(question, prompt, apiKey, label, model, memoryValues) {
+async function askGemini(question, prompt, apiKey, label, model, memoryValues, ctx) {
   const url = geminiUrl(model, apiKey);
   const post = level => fetch(url, {
     method: "POST",
@@ -495,15 +813,19 @@ async function askGemini(question, prompt, apiKey, label, model, memoryValues) {
   if (!parsed || (!Array.isArray(parsed.slots) && !Array.isArray(parsed.answers))) {
     throw new Error(`${label}: invalid JSON`);
   }
-  const slots = normalizeSlots(parsed, memoryValues);
+  ctx.rejected = [];
+  const slots = normalizeSlots(parsed, memoryValues, ctx);
+  if (ctx.rejected.length) console.log(`[${label}] rejected (not in DB): ${ctx.rejected.join(", ")}`);
   if (!slots.length) {
     const error = new Error(`${label}: no answer found`);
     error.noAnswer = true;
+    error.needs = slots.needs;
     throw error;
   }
   const answers = buildCombos(slots);
-  console.log(`[${label}] ✓ Answers: ${answers.join(" | ")}`);
-  return { answer: answers[0], answers, provider: label.toLowerCase(), slots };
+  const confidence = slotsConfidence(slots, slots.unknown);
+  console.log(`[${label}] ✓ Answers: ${answers.join(" | ")} (conf ${confidence}%${slots.unknown ? `, ${slots.unknown} unknown` : ""})`);
+  return { answer: answers[0], answers, provider: label.toLowerCase(), slots, confidence, unknown: slots.unknown, needs: slots.needs };
 }
 
 // ── Gemini Keys ───────────────────────────────────────────────
@@ -525,20 +847,52 @@ function orderedSlots(slots) {
   return ready.length ? ready : slots;
 }
 
-async function askAI(question, env, memoryFacts, memoryValues) {
-  const db = await loadDB();
-  const prompt = buildPrompt(db.text, memoryFacts);
+// Stufen: 1) Ausschnitt der passenden DB-Einträge (wenige Tokens) → reicht das Ergebnis nicht, 2) komplette DB beim nächsten Modell.
+async function askAI(question, env, memoryFacts, memoryValues, ctx) {
   const slots = orderedSlots(getGeminiSlots(env));
-  let lastError;
-  for (const slot of slots) {
+  if (!slots.length) throw new Error("No AI provider configured");
+  const subsetPrompt = ctx.retr.useSubset ? buildPrompt(ctx.retr.text, memoryFacts, true) : null;
+  let fullPrompt = null;
+  const promptFor = tier => tier === "subset" ? subsetPrompt : (fullPrompt || (fullPrompt = buildPrompt(ctx.db.text, memoryFacts, false)));
+
+  const queue = slots.slice();
+  let tier = subsetPrompt ? "subset" : "full";
+  let escalated = false, best = null, lastError = null;
+  const needs = [];
+  const escalate = slot => {
+    if (tier !== "subset") return;
+    tier = "full";
+    if (!queue.length && !escalated) queue.push(slot);   // nur ein Key: dasselbe Modell nochmal mit voller DB
+    escalated = true;
+  };
+  while (queue.length) {
+    const slot = queue.shift();
     try {
-      return await askGemini(question, prompt, slot.key, slot.label, slot.model, memoryValues);
+      const res = await askGemini(question, promptFor(tier), slot.key, slot.label, slot.model, memoryValues, ctx);
+      res.tier = tier;
+      needs.push(...(res.needs || []));
+      // Aus der vollen DB wird immer akzeptiert; aus dem Ausschnitt nur ein vollständiges, halbwegs sicheres Ergebnis
+      if (tier === "full" || (!res.unknown && res.confidence >= 50)) return res;
+      if (!best || res.confidence > best.confidence) best = res;
+      escalate(slot);
     } catch (e) {
       lastError = e;
       if (/HTTP (429|403)/.test(e.message)) keyCooldown.set(slot.label, Date.now() + KEY_COOLDOWN_MS);
+      if (e.noAnswer) { needs.push(...(e.needs || [])); escalate(slot); }
     }
   }
+  if (best) { best.needs = [...new Set(needs)]; return best; }
+  if (lastError) lastError.needs = [...new Set(needs)];
   throw lastError || new Error("No AI provider configured");
+}
+
+// Kurze Analyse für unbekannte Fragen: Teilfragen, fehlende Fakten (laut AI), nächstliegende DB-Einträge
+function analyzeUnknown(retr, needs) {
+  const bits = [];
+  if (retr.parts.length > 1) bits.push(`parts=${retr.parts.length}`);
+  if (needs && needs.length) bits.push(`missing: ${[...new Set(needs)].join("; ")}`);
+  bits.push(retr.nearest.length ? `nearest: ${retr.nearest.join(" ; ")}` : "nearest: none");
+  return bits.join(" | ");
 }
 
 // ── Listener: eigene KI-Abfrage nur zum Speichern ────────────
@@ -663,25 +1017,38 @@ export default {
       const requested = memories.find(m =>
         !intent.category || m.category === String(intent.category).toLowerCase()
       );
-      if (requested) return replyAnswers([requested.value], suffix, "temporary-memory");
+      if (requested) return replyAnswers([requested.value], suffix, "temporary-memory", 100);
     }
 
-    const dbAnswer = await exactLookup(question);
-    if (dbAnswer) return replyAnswers([dbAnswer], suffix, "database");
+    // Direkter Abgleich ohne KI: Live-Memory → exakt → gleiche Bedeutung/Wörter → Typos → mehrere Teilfragen einzeln
+    let db = null;
+    try {
+      db = await loadDB();
+      const memIdx = buildMemoryIndex(memories);
+      const direct = await resolvePart(db, question, memIdx) || await resolveParts(db, question, memIdx);
+      if (direct) return replyAnswers(direct.answers, suffix, direct.via, direct.conf);
+    } catch (e) {
+      console.error(`[OTEX] direct lookup error: ${e}`);
+    }
 
-    const fuzzyAnswer = await fuzzyLookup(question);
-    if (fuzzyAnswer) return replyAnswers([fuzzyAnswer], suffix, "database-fuzzy");
+    let retr = { parts: [question], useSubset: false, support: new Map(), text: "", nearest: [] };
+    try { if (db) retr = retrieveFor(db, question); } catch (e) { console.error(`[RETRIEVE] ${e}`); }
 
     try {
-      const result = await askAI(question, env, memoryFacts, memories.map(m => m.value));
-      return replyAnswers(result.answers, suffix, result.provider);
+      if (!db) db = await loadDB();
+      const result = await askAI(question, env, memoryFacts, memories.map(m => m.value), { db, retr, support: retr.support, rejected: [] });
+      // Teilweise gelöst: Rest zur Analyse loggen
+      if (result.unknown && env.GITHUB_TOKEN) ctx.waitUntil(logUnknown(question, env.GITHUB_TOKEN, analyzeUnknown(retr, result.needs)));
+      return replyAnswers(result.answers, suffix, result.provider, result.confidence);
     } catch (err) {
       console.error(`[OTEX] AI failed: ${err}`);
-      if (env.GITHUB_TOKEN) ctx.waitUntil(logUnknown(question, env.GITHUB_TOKEN));
+      if (env.GITHUB_TOKEN) ctx.waitUntil(logUnknown(question, env.GITHUB_TOKEN, analyzeUnknown(retr, err.needs)));
       if (intent?.action === "query" && memories.length) {
-        return replyAnswers([memories[0].value], suffix, "temporary-memory");
+        return replyAnswers([memories[0].value], suffix, "temporary-memory", 100);
       }
-      return json({ error: "All providers failed", detail: String(err) }, 502);
+      const out = { error: "All providers failed", detail: String(err) };
+      if (err.needs && err.needs.length) out.missing = err.needs;
+      return json(out, 502);
     }
   },
 };
