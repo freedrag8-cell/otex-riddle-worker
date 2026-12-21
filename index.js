@@ -333,7 +333,33 @@ function fuzzyScan(db, q, qToks) {
 }
 
 // Mehrere Teilfragen: nur wenn JEDE einzeln sicher gelöst ist (und keine sich auf eine andere bezieht)
+// "<Vorfrage> total exists from A and B" → Vorfrage + (A total exists) + (B total exists).
+// Reihenfolge: zuerst B vor A (so war es bei Sammy: kitsune and polaroidini → 23 48), danach wie gefragt (A vor B).
+const LIST_RE = /^(.*?)\s*(?:\band\s+)?(?:both\s+)?\b(total\s+exists?|exists?)\s+(?:from|of|for)\s+(.+?)\s+(?:and|&)\s+(.+?)\s*\??$/i;
+async function resolveList(db, question, memIdx) {
+  const m = String(question).trim().match(LIST_RE);
+  if (!m) return null;
+  const [, pre, stat, a, b] = m;
+  if (a.trim().split(/\s+/).length > 4 || b.trim().split(/\s+/).length > 4) return null;
+  const solve = async t => withAlts(db, t, await resolvePart(db, t, memIdx));
+  const slotOf = r => ({ live: false, options: r.answers.slice(0, 2).map((x, i) => ({ a: x, p: i === 0 ? 100 : 30 })) });
+  const ra = await solve(`${a.trim()} ${stat}`), rb = await solve(`${b.trim()} ${stat}`);
+  if (!ra || !rb) return null;
+  let slotsPre = [];
+  if (pre.trim().length >= 2) {
+    const rp = await solve(pre.trim());
+    if (!rp) return null;
+    slotsPre = [slotOf(rp)];
+  }
+  const sa = slotOf(ra), sb = slotOf(rb);
+  const first = buildCombos([...slotsPre, sb, sa]), second = buildCombos([...slotsPre, sa, sb]);
+  const answers = [...new Set([...first, ...second])].slice(0, 4);
+  return { answers, via: "database-fuzzy", conf: 90 };
+}
+
 async function resolveParts(db, question, memIdx) {
+  const lst = await resolveList(db, question, memIdx);
+  if (lst) return lst;
   const parts = splitParts(question);
   if (parts.length < 2 || needsChaining(parts)) return null;
   const slots = [];
