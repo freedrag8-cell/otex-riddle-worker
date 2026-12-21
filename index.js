@@ -334,7 +334,7 @@ function fuzzyScan(db, q, qToks) {
 
 // Mehrere Teilfragen: nur wenn JEDE einzeln sicher gelöst ist (und keine sich auf eine andere bezieht)
 // "<Vorfrage> total exists from A and B" → Vorfrage + (A total exists) + (B total exists).
-// Reihenfolge: zuerst B vor A (so war es bei Sammy: kitsune and polaroidini → 23 48), danach wie gefragt (A vor B).
+// Reihenfolge: zuerst wie gefragt (A vor B), danach umgekehrt (B vor A). Sammy hat beides schon so gewertet (kitsune and polaroidini → 2348).
 const LIST_RE = /^(.*?)\s*(?:\band\s+)?(?:both\s+)?\b(total\s+exists?|exists?)\s+(?:from|of|for)\s+(.+?)\s+(?:and|&)\s+(.+?)\s*\??$/i;
 async function resolveList(db, question, memIdx) {
   const m = String(question).trim().match(LIST_RE);
@@ -353,7 +353,7 @@ async function resolveList(db, question, memIdx) {
   }
   const sa = slotOf(ra), sb = slotOf(rb);
   const first = buildCombos([...slotsPre, sb, sa]), second = buildCombos([...slotsPre, sa, sb]);
-  const answers = [...new Set([...first, ...second])].slice(0, 4);
+  const answers = [...new Set([...second, ...first])].slice(0, 4);
   return { answers, via: "database-fuzzy", conf: 90 };
 }
 
