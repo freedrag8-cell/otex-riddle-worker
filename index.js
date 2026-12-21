@@ -63,7 +63,8 @@ function stemTok(w) {
 // "Release month of Orchidox" → ["releas","month","orchidox"] (Stopwörter weg, gestemmt, eindeutig)
 function tokenize(s) {
   const out = [];
-  for (const raw of normalizeQ(s).split(" ")) {
+  // "exist count" und "exist" meinen dasselbe (Exist-Zahlen): beides wird zu "exist"
+  for (const raw of normalizeQ(s).replace(/\bexists? counts?\b/g, "exist").split(" ")) {
     if (!raw) continue;
     for (const w of (TOKEN_ALIAS[raw] || [raw])) {
       if (STOPWORDS.has(w)) continue;
@@ -227,7 +228,7 @@ async function resolvePart(db, text, memIdx, cheap) {
   }
   // alter Levenshtein-Abgleich über die ganze Frage (nur bei längeren Fragen)
   if (cheap) return null;
-  const fz = fuzzyScan(db, nq);
+  const fz = fuzzyScan(db, nq, toks);
   if (fz) return { answers: [fz], via: "database-fuzzy", conf: 80 };
   return null;
 }
@@ -296,14 +297,32 @@ async function segmentPart(db, text, memIdx) {
   };
 }
 
-function fuzzyScan(db, q) {
+// Levenshtein über die ganze Frage, aber nur wenn sich die WÖRTER nur durch echte Tippfehler unterscheiden.
+// Ein anderes echtes Wort (gold ↔ total, 4th ↔ 5th, plants ↔ pants) oder ein zusätzliches/fehlendes Wort zählt NICHT als Tippfehler.
+function typoOnly(db, qToks, e) {
+  const qSet = new Set(qToks);
+  const onlyQ = qToks.filter(t => !e.tset.has(t));
+  const onlyE = e.toks.filter(t => !qSet.has(t));
+  if (onlyQ.length !== onlyE.length) return false;
+  const free = onlyE.slice();
+  for (const t of onlyQ) {
+    if (db.df.has(t) || /\d/.test(t)) return false;          // echtes Wort bzw. Zahl → kein Tippfehler
+    const max = t.length >= 5 ? 2 : 1;
+    const at = free.findIndex(u => !/\d/.test(u) && levenshtein(t, u, max) <= max);
+    if (at === -1) return false;
+    free.splice(at, 1);
+  }
+  return true;
+}
+
+function fuzzyScan(db, q, qToks) {
   const allowFuzzy = q.length >= 8;
   const candidates = [];
   for (const e of db.entries) {
     const maxLen = Math.max(q.length, e.nkey.length);
     const maxDist = allowFuzzy ? Math.floor(maxLen * 0.15) : 0;
     const d = levenshtein(q, e.nkey, maxDist);
-    if (d <= maxDist) candidates.push({ d, val: e.val });
+    if (d <= maxDist && (d === 0 || typoOnly(db, qToks, e))) candidates.push({ d, val: e.val });
   }
   if (!candidates.length) return null;
   candidates.sort((x, y) => x.d - y.d);
