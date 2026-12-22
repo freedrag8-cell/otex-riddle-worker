@@ -264,11 +264,28 @@ function existTable(db) {
 }
 const ansName = n => n.toUpperCase().replace(/[^A-Z0-9]/g, "");
 function existExtra(db, text) {
-  const t0 = normalizeQ(text);
+  let t0 = normalizeQ(text);
   if (!/\bexists?\b/.test(t0)) return null;
   if (/[?\n;|]|\band then\b/i.test(text) || (t0.match(/\bexists?\b/g) || []).length > 1) return null;   // zusammengesetzte Frage → erst zerlegen
   const ex = existTable(db);
   if (!ex.names.size) return null;
+  // Tippfehler im Brainrot-Namen ("tacorita biceclta"): Wörter, die in der DB sonst nicht vorkommen, an Namenswörter angleichen
+  const mutOnlyName = n => n.split(" ").every(w => w === "and" || MUT_WORDS.some(([x]) => x.split(" ").includes(w)));
+  if (!ex.sorted.some(n => !mutOnlyName(n) && ` ${t0} `.includes(` ${n} `))) {
+    if (!ex.words) ex.words = [...new Set(ex.sorted.flatMap(n => n.split(" ")))].filter(w => w.length >= 5);
+    const FIXOK = new Set(["exist", "exists"]);
+    t0 = t0.split(" ").map(w => {
+      if (w.length < 5 || /\d/.test(w) || FIXOK.has(w) || db.df.has(w) || ex.words.includes(w) || MUT_WORDS.some(([x]) => x === w)) return w;
+      const max = w.length >= 8 ? 2 : 1;
+      let best = null, bd = max + 1;
+      for (const v of ex.words) {
+        if (Math.abs(v.length - w.length) > max) continue;
+        const d = levenshtein(w, v, max);
+        if (d < bd) { bd = d; best = v; }
+      }
+      return best && bd <= max ? best : w;
+    }).join(" ");
+  }
   // Brainrot-Name (längster Treffer) herausnehmen, bevor Mutationswörter gesucht werden
   let t = ` ${t0} `, name = null;
   const found = [];
