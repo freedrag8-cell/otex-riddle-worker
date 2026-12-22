@@ -64,7 +64,7 @@ function stemTok(w) {
 function tokenize(s) {
   const out = [];
   // "exist count" und "exist" meinen dasselbe (Exist-Zahlen): beides wird zu "exist"
-  for (const raw of normalizeQ(s).replace(/\bexists? counts?\b/g, "exist").split(" ")) {
+  for (const raw of normalizeQ(s).replace(/\bexists? counts?\b/g, "exist").replace(/\bexists? (?:from|of|for)\b/g, "exist").split(" ")) {
     if (!raw) continue;
     for (const w of (TOKEN_ALIAS[raw] || [raw])) {
       if (STOPWORDS.has(w)) continue;
@@ -1010,7 +1010,8 @@ function orderedSlots(slots) {
 async function askAI(question, env, memoryFacts, memoryValues, ctx) {
   const slots = orderedSlots(getGeminiSlots(env));
   if (!slots.length) throw new Error("No AI provider configured");
-  const subsetPrompt = ctx.retr.useSubset ? buildPrompt(ctx.retr.text, memoryFacts, true) : null;
+  // Standard: die KI bekommt IMMER die komplette Database. Nur mit Env-Variable AI_SUBSET=1 gibt es zuerst einen kleinen Ausschnitt (spart Tokens).
+  const subsetPrompt = (ctx.retr.useSubset && env.AI_SUBSET === "1") ? buildPrompt(ctx.retr.text, memoryFacts, true) : null;
   let fullPrompt = null;
   const promptFor = tier => tier === "subset" ? subsetPrompt : (fullPrompt || (fullPrompt = buildPrompt(ctx.db.text, memoryFacts, false)));
 
