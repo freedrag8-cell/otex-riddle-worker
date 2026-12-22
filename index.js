@@ -284,12 +284,14 @@ function existExtra(db, text) {
   name = real[0] || null;
   t = ` ${t0} `;
   if (name) t = t.replace(` ${name} `, " ");
-  const muts = [];
+  const mfound = [];
   let rest = t;
   for (const [w, m] of MUT_WORDS) {
     const re = new RegExp(`\\b${w}\\b`, "g");
-    if (re.test(rest)) { if (!muts.includes(m)) muts.push(m); rest = rest.replace(re, " "); }
+    const at = rest.search(re);
+    if (at !== -1) { if (!mfound.some(f => f[1] === m)) mfound.push([at, m]); rest = rest.replace(re, x => " ".repeat(x.length)); }
   }
+  const muts = mfound.sort((x, y) => x[0] - y[0]).map(f => f[1]);   // in der Reihenfolge der Frage
   const has = re => re.test(t0);
   // Bleibt ein fremdes Wort übrig (z.B. "best dlc brainrot plus …"), ist es eine zusammengesetzte Frage → Teilfragen einzeln lösen
   const FILLER = new Set("what which who how many much is are the a an of from for in on to with has have does do did there total overall game exist exists count counts brainrot brainrots most least highest lowest fewest largest biggest smallest common commonest rarest rare max min maximum minimum mutated mutation mutations and plus all across tell me please pls amount number whats whos name give".split(" "));
@@ -299,7 +301,10 @@ function existExtra(db, text) {
     const row = ex.names.get(name);
     // Summe mehrerer Mutationen: "gold and diamond exist from kitsune"
     if (muts.length >= 2 && has(/\b(and|plus|with|\+)\b|&/) && muts.every(m => row[m] !== undefined)) {
-      return [String(muts.reduce((a, m) => a + row[m], 0))];
+      // "gold and diamond exists" = die Zahlen hintereinander (6 und 2 → 62); als Ersatz die Summe (8). Bei "plus/with/+" zuerst die Summe.
+      const cat = muts.map(m => row[m]).join(""), sum = String(muts.reduce((a, m) => a + row[m], 0));
+      const sumFirst = has(/\bplus\b|\bwith\b|\+/) && !has(/\band\b/);
+      return [...new Set(sumFirst ? [sum, cat] : [cat, sum])];
     }
     // alles außer Base: "mutated exist of kitsune"
     if (has(/\bmutated\b|\bmutations?\b/) && !muts.length && row.base !== undefined) return [String(row.total - row.base)];
