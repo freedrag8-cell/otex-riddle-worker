@@ -149,7 +149,10 @@ function splitParts(q) {
   let s = String(q).trim();
   const marks = s.match(/(?:^|\s)\d{1,2}[.)]\s+/g);
   if (marks && marks.length >= 2) s = s.replace(/(?:^|\s)\d{1,2}[.)]\s+/g, "\n");
-  const parts = s.split(/[?\n;|]+|\.\s+(?=\S)|\s+and then\s+|\s+plus\s+|\s+\+\s+|\s*(?:->|→|=>)\s*/i).map(x => x.trim()).filter(x => x.length >= 2);
+  // "100 + 100" / "5 plus 5" zwischen Zahlen ist Rechnen, kein Trenner
+  s = s.replace(/(\d)\s*\+\s*(?=\d)/g, "$1\u0001").replace(/(\d)\s+plus\s+(?=\d)/gi, "$1\u0002");
+  const parts = s.split(/[?\n;|]+|\.\s+(?=\S)|\s+and then\s+|\s+plus\s+|\s+\+\s+|\s*(?:->|→|=>)\s*/i)
+    .map(x => x.replace(/\u0001/g, "+").replace(/\u0002/g, " plus ").trim()).filter(x => x.length >= 2);
   return parts.length ? parts : [s];
 }
 // Spätere Teilfrage bezieht sich auf eine frühere ("it", "that brainrot", "its owner") → braucht echtes Schlussfolgern
@@ -192,6 +195,43 @@ function queryTokens(db, text) {
 // ── Eine Frage deterministisch lösen (kein API-Aufruf) ────────
 // Reihenfolge: Live-Memory → exakt → normalisiert → ohne Leerzeichen → gleiche Wörter (Reihenfolge/Füllwörter egal, Typos ok) → Levenshtein
 // Rückgabe: { answers:[…], via, conf } oder null (unbekannt oder mehrdeutig)
+// ── Taschenrechner: "what is 100+10", "5 times 6", "(2+3)*4" … (nur reine Rechenaufgaben, kein eval) ──
+function calcExpr(text) {
+  let t = String(text).toLowerCase().trim();
+  t = t.replace(/^(?:hey\s+)?(?:what(?:'s|s| is| are)?|how much is|how much are|calculate|compute|solve|calc|whats)\s+/, "");
+  t = t.replace(/[\s=?!.]+$/, "").trim();
+  if (!t || /\b\d{1,4}-\d{1,2}-\d{1,4}\b/.test(t)) return null;
+  t = t.replace(/(\d),(?=\d{3}\b)/g, "$1")
+       .replace(/\bto the power of\b|\bpower\b/g, "^")
+       .replace(/\bmultiplied by\b|\btimes\b|×/g, "*")
+       .replace(/\bdivided by\b|\bover\b|÷/g, "/")
+       .replace(/\bplus\b/g, "+").replace(/\bminus\b/g, "-")
+       .replace(/(\d)\s*x\s*(?=[\d(])/g, "$1*");
+  if (/[^\d\s+\-*/^().]/.test(t)) return null;
+  if (!/\d\s*[+\-*/^]\s*[\d(]|\)\s*[+\-*/^]/.test(t) && !/[+\-*/^]\s*\(/.test(t)) return null;
+  const tok = t.match(/\d+(?:\.\d+)?|[+\-*/^()]/g);
+  if (!tok || tok.join("").length < t.replace(/\s/g, "").length) return null;
+  let i = 0;
+  const peek = () => tok[i];
+  const prim = () => {
+    const x = tok[i++];
+    if (x === undefined) throw 0;
+    if (x === "(") { const v = add(); if (tok[i++] !== ")") throw 0; return v; }
+    if (x === "-") return -pow();
+    if (x === "+") return pow();
+    const n = Number(x); if (!Number.isFinite(n)) throw 0; return n;
+  };
+  const pow = () => { const b = prim(); if (peek() === "^") { i++; return Math.pow(b, pow()); } return b; };
+  const mul = () => { let v = pow(); while (peek() === "*" || peek() === "/") { const o = tok[i++]; const r = pow(); if (o === "/") { if (r === 0) throw 0; v /= r; } else v *= r; } return v; };
+  const add = () => { let v = mul(); while (peek() === "+" || peek() === "-") { const o = tok[i++]; const r = mul(); v = o === "+" ? v + r : v - r; } return v; };
+  let v;
+  try { v = add(); if (i !== tok.length) return null; } catch { return null; }
+  if (!Number.isFinite(v) || Math.abs(v) > 1e15) return null;
+  if (Number.isInteger(v)) return [String(v)];
+  const f = n => String(Number(v.toFixed(n)));
+  return [...new Set([f(2), f(4), f(1)])];
+}
+
 async function resolvePart(db, text, memIdx, cheap) {
   const q = text.toLowerCase().trim();
   const nq = normalizeQ(text);
@@ -204,6 +244,8 @@ async function resolvePart(db, text, memIdx, cheap) {
     if (m) return { answers: [m], via: "temporary-memory", conf: 100 };
   }
   if (db.multi.has(q)) return { answers: db.multi.get(q).slice().reverse(), via: "database", conf: 100 };
+  const calc = calcExpr(text);
+  if (calc) return { answers: calc, via: "calculator", conf: 100 };
 
   const valsOf = idxs => {
     const nkeys = new Set(idxs.map(i => db.entries[i].nkey));
@@ -246,7 +288,7 @@ function isAlias(a, b) {
   return l.length <= s.length * 2.5 && l.includes(s) && !/[;,]/.test(a + b);
 }
 function withAlts(db, text, r) {
-  if (!r || r.via === "temporary-memory") return r;
+  if (!r || r.via === "temporary-memory" || r.via === "calculator") return r;
   const exact = r.via === "database";
   const { toks } = queryTokens(db, text);
   const have = new Set(r.answers);
