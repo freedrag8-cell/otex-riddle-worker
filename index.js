@@ -1124,7 +1124,8 @@ export default {
     }
 
     let suffix = "";
-    const match = question.match(/\s*\+(\d+)\s*$/);
+    // "+123" am Ende = Anhängsel (OTEX Sender). Ist die ganze Frage aber eine Rechenaufgabe ("what is 100+32"), ist das KEIN Anhängsel.
+    const match = calcExpr(question) ? null : question.match(/\s*\+(\d+)\s*$/);
     if (match) {
       suffix = match[1];
       question = question.slice(0, match.index).trim();
