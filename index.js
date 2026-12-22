@@ -159,9 +159,12 @@ function splitParts(q) {
   const marks = s.match(/(?:^|\s)\d{1,2}[.)]\s+/g);
   if (marks && marks.length >= 2) s = s.replace(/(?:^|\s)\d{1,2}[.)]\s+/g, "\n");
   // "100 + 100" / "5 plus 5" zwischen Zahlen ist Rechnen, kein Trenner
-  s = s.replace(/(\d)\s*\+\s*(?=\d)/g, "$1\u0001").replace(/(\d)\s+plus\s+(?=\d)/gi, "$1\u0002");
-  const parts = s.split(/[?\n;|]+|\.\s+(?=\S)|\s+and then\s+|\s+and\s+(?=(?:what|which|who|whom|whose|how|where|when)\b)|\s+plus\s+|\s+\+\s+|\s*(?:->|→|=>)\s*/i)
-    .map(x => x.replace(/\u0001/g, "+").replace(/\u0002/g, " plus ").trim()).filter(x => x.length >= 2);
+  // Nur wenn die Zahl links wirklich ein Rechen-Anfang ist (Satzanfang, "what is", Operator), nicht bei "update 78 plus 62" / "1 of 1 plus 4".
+  const LEAD = String.raw`(?<=(?:^|\b(?:is|are|whats|calculate|solve|compute|calc|equals?|plus|minus|times|over|by)\s+|[(+\-*/^x×÷]\s*))`;
+  s = s.replace(new RegExp(LEAD + String.raw`(\d+(?:\.\d+)?)\s*\+\s*(?=\d)`, "gi"), "$1\u0001")
+       .replace(new RegExp(LEAD + String.raw`(\d+(?:\.\d+)?)\s+plus\s+(?=\d)`, "gi"), "$1\u0002");
+  const parts = s.split(/[?\n;|]+|(?<!\b(?:st|dr|mr|mrs|ms|vs|jr|sr|no))\.\s+(?=\S)|\s+and then\s+|\s+and\s+(?=(?:what|which|who|whom|whose|how|where|when)\b|(?:the\s+)?(?:total\s+)?exists?\b)|\s+plus\s+|\s+\+\s+|\s*(?:->|→|=>)\s*/i)
+    .map(x => x.replace(/\u0001/g, "+").replace(/\u0002/g, " plus ").trim()).filter(x => x.length >= 2 || /^\d$/.test(x));
   return parts.length ? parts : [s];
 }
 // Spätere Teilfrage bezieht sich auf eine frühere ("it", "that brainrot", "its owner") → braucht echtes Schlussfolgern
@@ -263,6 +266,7 @@ const ansName = n => n.toUpperCase().replace(/[^A-Z0-9]/g, "");
 function existExtra(db, text) {
   const t0 = normalizeQ(text);
   if (!/\bexists?\b/.test(t0)) return null;
+  if (/[?\n;|]|\band then\b/i.test(text) || (t0.match(/\bexists?\b/g) || []).length > 1) return null;   // zusammengesetzte Frage → erst zerlegen
   const ex = existTable(db);
   if (!ex.names.size) return null;
   // Brainrot-Name (längster Treffer) herausnehmen, bevor Mutationswörter gesucht werden
@@ -287,6 +291,10 @@ function existExtra(db, text) {
     if (re.test(rest)) { if (!muts.includes(m)) muts.push(m); rest = rest.replace(re, " "); }
   }
   const has = re => re.test(t0);
+  // Bleibt ein fremdes Wort übrig (z.B. "best dlc brainrot plus …"), ist es eine zusammengesetzte Frage → Teilfragen einzeln lösen
+  const FILLER = new Set("what which who how many much is are the a an of from for in on to with has have does do did there total overall game exist exists count counts brainrot brainrots most least highest lowest fewest largest biggest smallest common commonest rarest rare max min maximum minimum mutated mutation mutations and plus all across tell me please pls amount number whats whos name give".split(" "));
+  const leftover = rest.trim().split(/\s+/).filter(w => w && !FILLER.has(w));
+  if (leftover.length) return null;
   if (name) {
     const row = ex.names.get(name);
     // Summe mehrerer Mutationen: "gold and diamond exist from kitsune"
@@ -374,7 +382,7 @@ function isAlias(a, b) {
   return l.length <= s.length * 2.5 && l.includes(s) && !/[;,]/.test(a + b);
 }
 function withAlts(db, text, r) {
-  if (!r || r.via === "temporary-memory" || r.via === "calculator") return r;
+  if (!r || r.via === "temporary-memory" || r.via === "calculator" || /\bexists?\b/i.test(text)) return r;
   const exact = r.via === "database";
   const { toks } = queryTokens(db, text);
   const have = new Set(r.answers);
@@ -489,14 +497,16 @@ async function resolveParts(db, question, memIdx) {
   const lst = await resolveList(db, question, memIdx);
   if (lst) return lst;
   const parts = splitParts(question);
-  if (parts.length < 2 || needsChaining(parts)) return null;
+  if (parts.length < 2) return null;
+  const chain = needsChaining(parts);   // Pronomen wie "that" können Relativsatz sein: nur wenn der Teil exakt in der DB steht, ist er sicher
   const slots = [];
   let conf = 100, via = "database", anyFuzzy = false;
   for (const p of parts) {
     // reine Zahl als Teilfrage ("... plus 36") = Zahl wird wörtlich angehängt, wie das "+36"-Anhängsel
     const r = /^\d{1,9}$/.test(p) ? { answers: [p], via: "database", conf: 90 }
-      : withAlts(db, p, (await resolvePart(db, p, memIdx)) || (await segmentPart(db, p, memIdx)));
+      : withAlts(db, p, (await resolvePart(db, p, memIdx)) || (await resolveList(db, p, memIdx)) || (await segmentPart(db, p, memIdx)));
     if (!r) return null;
+    if (chain && REF_RE.test(p) && r.via !== "database" && r.via !== "calculator") return null;
     conf = Math.min(conf, r.conf);
     if (r.via !== "database") anyFuzzy = true;
     if (r.via === "temporary-memory") via = "temporary-memory";
@@ -1274,7 +1284,10 @@ export default {
     try {
       db = await loadDB(ctx);
       const memIdx = buildMemoryIndex(memories);
-      const direct = withAlts(db, question, await resolvePart(db, question, memIdx)) || await resolveParts(db, question, memIdx);
+      let direct = withAlts(db, question, await resolvePart(db, question, memIdx));
+      // Steht die ganze Frage nicht exakt in der DB, aber sie hat mehrere Teilfragen (; | ? usw.), gewinnt die Zerlegung vor dem unscharfen Gesamt-Treffer
+      if ((!direct || direct.via !== "database") && splitParts(question).length > 1) direct = (await resolveParts(db, question, memIdx)) || direct;
+      if (!direct) direct = await resolveParts(db, question, memIdx);
       if (direct) return replyAnswers(direct.answers, suffix, direct.via, direct.conf);
     } catch (e) {
       console.error(`[OTEX] direct lookup error: ${e}`);
