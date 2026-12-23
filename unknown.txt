@@ -8,3 +8,4 @@
 2026-12-22 | W pop riddle? || nearest: middle name = BRAKTA ; my middle name = BRAKTA
 2026-12-22 | someone keeps begging for sweden traits || missing: which trait or country is missing | nearest: how many traits = 47 ; lucky trait = LUCKY
 2026-12-23 | Bubblegum Machine has been activated! || nearest: bubblegum machine = BUBBLEGUMMACHINE ; bubblegum = BUBBLEGUM
+2026-12-23 | Sammy dropped 250 Candy Canes in your server! || nearest: sammy = SAMMY ; candy = CANDY
