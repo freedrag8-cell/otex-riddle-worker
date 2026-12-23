@@ -10,3 +10,4 @@
 2026-12-23 | Bubblegum Machine has been activated! || nearest: bubblegum machine = BUBBLEGUMMACHINE ; bubblegum = BUBBLEGUM
 2026-12-23 | Sammy dropped 250 Candy Canes in your server! || nearest: sammy = SAMMY ; candy = CANDY
 2026-12-23 | get those candy canes asap || missing: none | nearest: candy = CANDY ; what can a phoenix do = REBORN
+2026-12-23 | Sammy added 25000 stock to Nutcracko Turbo Express at the Candy Cane Merchant! || missing: Please ask a question based on the knowledge base. | nearest: nutcracker = NUTCRACKER ; sammy = SAMMY
