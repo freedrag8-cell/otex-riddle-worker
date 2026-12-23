@@ -21,3 +21,4 @@
 2026-12-23 | Sammy added +15 minutes of 4x Fuse Machine Luck! || nearest: fuse machine = LAFUSEMACHINE ; sammy = SAMMY
 2026-12-23 | ty guys for coming to taco tuesday || nearest: what is taco tuesday = ARECURRINGTACOTHEMEDADMINABUSEEVENTDATESANDTIMINGCANCHANGE ; taco tuesday = TUESDAY
 2026-12-23 | see you all tomorrow for the mini admin abuse :3 || nearest: admin abuse = JANDEL ; what is admin abuse = ALIMITEDTIMEEVENTWHEREGAMEADMINISTRATORSCANSPAWNCONTENTANDACTIVATESPECIALEVENTSORTRAITS
+2026-12-23 | Sammy added 50,000 stock to Nutcracko Turbo Express at the Candy Cane Shop! || missing: Nutcracko Turbo Express in knowledge base | nearest: nutcracker = NUTCRACKER ; sammy = SAMMY
