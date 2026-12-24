@@ -34,3 +34,4 @@
 2026-12-24 | You delivered Star Lucky Block to your base! || nearest: lucky block = JULY2025 ; lucky blocks = JULY2025
 2026-12-24 | You have added Tris di Dolcini to Fuse Machine! || nearest: fuse machine = LAFUSEMACHINE ; fuse = LAFUSEMACHINE
 2026-12-24 | we'll run 40x luck only today and tmr bc its actually too op || nearest: op brainrot today = LUPAANDLIPA ; today update = HYDRASERPENT
+2026-12-24 | unless theres a special occasion or something in the future || nearest: special rarities = ADMINTACOSPOOKYFESTIVE ; special number = 6767
