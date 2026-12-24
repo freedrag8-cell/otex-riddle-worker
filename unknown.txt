@@ -30,3 +30,4 @@
 2026-12-24 | Your base is already locked! || missing: Please ask a question. | nearest: new base = EMPEROR ; the new base = EMPEROR
 2026-12-24 | Successfully executed "balloon" on Nolan_TheDino! || nearest: none
 2026-12-24 | Sammy has turned on Santa's Conveyor for 10 minutes || nearest: sammy = SAMMY ; update 10 = FUSEMACHINE
+2026-12-24 | The Hacker Event is here! You got a free spin! || nearest: hacker event day = 21 ; hacker event date = NOVEMBER2026
