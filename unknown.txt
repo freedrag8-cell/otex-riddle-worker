@@ -47,3 +47,4 @@
 2026-12-24 | and you will get a random discount on them each time it refreshes || nearest: what do you get on halloween = CANDY ; how do you get draculino = REDCARPET
 2026-12-24 | im just gonna open it now || nearest: who am i = SPYDERSAMMY ; who am i = SAMMY
 2026-12-24 | hasted is a W programmer it even updated on the board too || nearest: programmer = HASTED ; halloween event board removed = NOVEMBER22025
+2026-12-24 | what mutation do yall want for the next restock || nearest: what do zombies want = BRAINS ; what is the next mutation after candy = LAVA
