@@ -86,3 +86,4 @@
 2026-12-24 | Sammy added a limited Meowl to the Fuse Machine! || nearest: meowl added = OCTOBER2025 ; fuse machine = LAFUSEMACHINE
 2026-12-24 | Sammy added a limited Strawberry Elephant to Santa's Conveyor! || nearest: strawberry elephant added = AUGUST2025 ; strawberry elephant = STRAWBERRYELEPHANT
 2026-12-24 | Someone is stealing your Chicleteira Bicicleteira || nearest: steal a brainrot release = MAY2025 ; steal a brainrot release release = MAY2025
+2026-12-24 | You locked your base for 230 Seconds! || nearest: second fuse = WITCHFUSE ; second best = STRAWBERRYELEPHANT
