@@ -101,3 +101,4 @@
 2026-12-24 | You need $902 more to buy this || nearest: what do you need for the headless merchant = CANDYCORN ; what brainrot do you need for new ritual = MONEYMONEYPUGGY
 2026-12-24 | should i restock candy cane shop one more time since we have yin yang on || nearest: yin yang = YINYANG ; candy = CANDY
 2026-12-24 | only restocking one last time and saving the rest for tmr || nearest: how many one of one = 155 ; last mutation = CRYSTAL
+2026-12-24 | Sammy added 100,000 stock to Nutcracko Turbo Express at the Candy Cane Shop! || nearest: nutcracker = NUTCRACKER ; sammy = SAMMY
