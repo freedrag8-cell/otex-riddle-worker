@@ -52,6 +52,47 @@ async function loadDB(ctx) {
   return dbCache;
 }
 
+// ── Spiel-Meldungen: darauf reagiert die KI nicht ─────────────────────────────
+// Keine KI-Anfrage, kein Eintrag in unknown.txt, Antwort ist leer ("ignored"). Gilt nie für Fragen mit "?".
+// Eigene Muster ohne neues Deployment: Datei ignore.txt im GitHub-Repo (eine Zeile = ein Muster, "*" = beliebiger Text,
+// ohne "*" reicht ein Teil des Satzes; "#" am Anfang = Kommentar).
+const IGNORE_URL = `${REPO_BASE}/ignore.txt`;
+const NOTICE_PATTERNS = [
+  /^sammy\s+(added|dropped|gave|spawned|activated|started|ended|stopped|enabled|disabled|restocked|just\s+(added|dropped|spawned|activated|started))\b/i, // "Sammy added 100 stock to …", "Sammy dropped 250 Candy Canes …"
+  /\bstock\s+to\b.+\bat\s+the\b/i,                                                                                                           // "… added 500 stock to X at the Candy Cane Shop!"
+  /\bin\s+your\s+server\b/i,                                                                                                                 // "… dropped 250 Candy Canes in your server!"
+  /^you\s+(locked|unlocked|unwrapped|received|got|found|opened|collected|claimed|bought|purchased|sold|earned|stole|lost|equipped|upgraded|rebirthed|completed|activated)\b/i, // "You locked your base for 240 Seconds!"
+  /\b(has|have)\s+been\s+(activated|deactivated|started|ended|stopped|enabled|disabled|spawned|restocked)\b/i,                               // "Bubblegum Machine has been activated!"
+  /^(ty|thx|thanks|thank\s+you)(\s*[!.:)]*$|\s+(guys|all|everyone|everybody|so\s+much|a\s+lot|for\s+\w+|sammy)\b)/i,                              // "ty guys for coming to taco tuesday"
+  /^see\s+(you|ya)\s+(all|guys|everyone|everybody|tomorrow|later|soon|next|then)\b/i,                                                         // "see you all tomorrow …"
+];
+let ignoreCache = { at: 0, rules: [] };
+function ignoreRule(line) {
+  const t = line.trim();
+  if (!t || t.startsWith("#")) return null;
+  const esc = t.replace(/[.+^${}()|[\]\\?]/g, "\\$&").replace(/\*/g, ".*");
+  try { return new RegExp(t.includes("*") ? `^${esc}$` : esc, "i"); } catch { return null; }
+}
+async function loadIgnoreRules(ctx) {
+  if (Date.now() - ignoreCache.at < DB_CACHE_MS) return ignoreCache.rules;
+  const refresh = async () => {
+    try {
+      const r = await fetch(IGNORE_URL);
+      ignoreCache = { at: Date.now(), rules: r.ok ? (await r.text()).split("\n").map(ignoreRule).filter(Boolean) : [] };
+    } catch { ignoreCache.at = Date.now(); }
+  };
+  if (ignoreCache.at && ctx && typeof ctx.waitUntil === "function") { ctx.waitUntil(refresh()); ignoreCache.at = Date.now(); return ignoreCache.rules; }
+  await refresh();
+  return ignoreCache.rules;
+}
+async function isGameNotice(text, ctx) {
+  const t = String(text || "").trim();
+  if (!t || t.includes("?")) return false;
+  if (NOTICE_PATTERNS.some(re => re.test(t))) return true;
+  const rules = await loadIgnoreRules(ctx);
+  return rules.some(re => re.test(t));
+}
+
 // ── Semantik: Tokens, Stopwörter, Stemming ───────────────────
 const STOPWORDS = new Set(["what","which","is","are","was","were","the","a","an","of","in","on","at","to","for","did","does","do","this","that","it","its","and","please","pls","tell","whats"]);
 const TOKEN_ALIAS = { whos: ["who"], wheres: ["where"], hows: ["how"], im: ["i", "am"] };
@@ -493,25 +534,47 @@ function fuzzyScan(db, q, qToks) {
 // Mehrere Teilfragen: nur wenn JEDE einzeln sicher gelöst ist (und keine sich auf eine andere bezieht)
 // "<Vorfrage> total exists from A and B" → Vorfrage + (A total exists) + (B total exists).
 // Reihenfolge: zuerst wie gefragt (A vor B), danach umgekehrt (B vor A). Sammy hat beides schon so gewertet (kitsune and polaroidini → 2348).
-const LIST_RE = /^(.*?)\s*(?:\band\s+)?(?:both\s+)?\b(total\s+exists?|exists?)\s+(?:from|of|for)\s+(.+?)\s+(?:and|&)\s+(.+?)\s*\??$/i;
+const LIST_RE = /^(.*?)\s*\b(total\s+exists?|exists?)\s+(?:from|of|for)\s+(.+?)\s*\??$/i;
 async function resolveList(db, question, memIdx) {
   const m = String(question).trim().match(LIST_RE);
   if (!m) return null;
-  const [, pre, stat, a, b] = m;
-  if (a.trim().split(/\s+/).length > 4 || b.trim().split(/\s+/).length > 4) return null;
+  let pre = m[1].trim().replace(/(?:\s+|^)(?:and|both|the|plus|then|of)$/i, "").replace(/(?:\s+|^)(?:and|both|the|plus|then|of)$/i, "").trim();
+  const stat = m[2], subj = m[3].trim().split(/\s+/);
+  if (subj.length < 3 || subj.length > 14) return null;
   const solve = async t => withAlts(db, t, await resolvePart(db, t, memIdx));
   const slotOf = r => ({ live: false, options: r.answers.slice(0, 2).map((x, i) => ({ a: x, p: i === 0 ? 100 : 30 })) });
-  const ra = await solve(`${a.trim()} ${stat}`), rb = await solve(`${b.trim()} ${stat}`);
-  if (!ra || !rb) return null;
+  // Teile die Namensliste an "and" / "plus" / "&" / "," so, dass jeder Teil ein bekannter Brainrot ist (Namen mit "and" bleiben ganz)
+  const isSep = w => /^(?:and|plus|&|\+)$/i.test(w) || w.endsWith(",");
+  const memo = new Map();
+  const items = async (a) => {              // a = Startindex im Wortarray; liefert Liste aus {r,end} oder null
+    if (memo.has(a)) return memo.get(a);
+    let out = null;
+    for (let b = subj.length; b > a && !out; b--) {
+      let words = subj.slice(a, b).map(w => w.replace(/,$/, ""));
+      if (!words.length || words.length > 5) continue;
+      const atEnd = b === subj.length;
+      if (!atEnd && !isSep(subj[b])) { if (!subj[b - 1].endsWith(",")) continue; }
+      const r = await solve(`${words.join(" ")} ${stat}`);
+      if (!r) continue;
+      if (atEnd) { out = [r]; break; }
+      const nextStart = subj[b - 1].endsWith(",") && !isSep(subj[b]) ? b : b + 1;
+      const rest = nextStart < subj.length ? await items(nextStart) : null;
+      if (rest) out = [r, ...rest];
+    }
+    memo.set(a, out);
+    return out;
+  };
+  const list = await items(0);
+  if (!list || list.length < 2 || list.length > 5) return null;
   let slotsPre = [];
-  if (pre.trim().length >= 2) {
-    const rp = await solve(pre.trim());
+  if (pre.length >= 2) {
+    const rp = await solve(pre);
     if (!rp) return null;
     slotsPre = [slotOf(rp)];
   }
-  const sa = slotOf(ra), sb = slotOf(rb);
-  const first = buildCombos([...slotsPre, sb, sa]), second = buildCombos([...slotsPre, sa, sb]);
-  const answers = [...new Set([...second, ...first])].slice(0, 4);
+  const slots = list.map(slotOf);
+  const first = buildCombos([...slotsPre, ...slots]), second = buildCombos([...slotsPre, ...slots.slice().reverse()]);
+  const answers = [...new Set([...first, ...second])].slice(0, 4);
   return { answers, via: "database-fuzzy", conf: 90 };
 }
 
@@ -1236,6 +1299,11 @@ export default {
     const userId = typeof body.userId === "string" && body.userId.trim()
       ? body.userId.trim().toLowerCase()
       : "sammy";
+
+    // Spiel-Meldungen ("Sammy added … stock", "You locked your base …"): keine KI, kein unknown.txt, leere Antwort
+    if (await isGameNotice(question, ctx)) {
+      return json({ ignored: true, answer: "", answers: [], provider: "ignored", confidence: 0 }, 200);
+    }
 
     // ── Listener-Modus: Sammys Nachrichten still mitlesen und Fakten speichern ──
     // Antwortet sofort, die KI arbeitet im Hintergrund (ctx.waitUntil) und blockiert keine Riddle-Antworten.
