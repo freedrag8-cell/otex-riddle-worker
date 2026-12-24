@@ -24567,3 +24567,4 @@ digi narwhal first reskin = JOLLYNARWHAL
 what was the first reskin of digi narwhal = JOLLYNARWHAL
 best brainrot out of the ice fishing event = JOLLYNARWHAL
 second best brainrot out of the ice fishing event = RUDOLEDON
+third best brainrot out of the ice fishing event = CHILLINCHILLI 
