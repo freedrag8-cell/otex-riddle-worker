@@ -26,3 +26,4 @@
 2026-12-23 | Sammy added 2,500 stock to Sammyni Santanini at the Candy Cane Shop! || nearest: sammy = SAMMY ; candy = CANDY
 2026-12-23 | You locked your base for 240 Seconds! || nearest: second fuse = WITCHFUSE ; second best = STRAWBERRYELEPHANT
 2026-12-23 | Whats || missing: Please complete your question. | nearest: none
+2026-12-24 | What the best brainrot in the fuse and what day is Christmas on || parts=2 | nearest: best christmas fuse = DRAGONGINGERINI ; christmas fuse day = 5
