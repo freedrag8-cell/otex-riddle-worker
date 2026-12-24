@@ -52,47 +52,6 @@ async function loadDB(ctx) {
   return dbCache;
 }
 
-// ── Spiel-Meldungen: darauf reagiert die KI nicht ─────────────────────────────
-// Keine KI-Anfrage, kein Eintrag in unknown.txt, Antwort ist leer ("ignored"). Gilt nie für Fragen mit "?".
-// Eigene Muster ohne neues Deployment: Datei ignore.txt im GitHub-Repo (eine Zeile = ein Muster, "*" = beliebiger Text,
-// ohne "*" reicht ein Teil des Satzes; "#" am Anfang = Kommentar).
-const IGNORE_URL = `${REPO_BASE}/ignore.txt`;
-const NOTICE_PATTERNS = [
-  /^sammy\s+(added|dropped|gave|spawned|activated|started|ended|stopped|enabled|disabled|restocked|just\s+(added|dropped|spawned|activated|started))\b/i, // "Sammy added 100 stock to …", "Sammy dropped 250 Candy Canes …"
-  /\bstock\s+to\b.+\bat\s+the\b/i,                                                                                                           // "… added 500 stock to X at the Candy Cane Shop!"
-  /\bin\s+your\s+server\b/i,                                                                                                                 // "… dropped 250 Candy Canes in your server!"
-  /^you\s+(locked|unlocked|unwrapped|received|got|found|opened|collected|claimed|bought|purchased|sold|earned|stole|lost|equipped|upgraded|rebirthed|completed|activated)\b/i, // "You locked your base for 240 Seconds!"
-  /\b(has|have)\s+been\s+(activated|deactivated|started|ended|stopped|enabled|disabled|spawned|restocked)\b/i,                               // "Bubblegum Machine has been activated!"
-  /^(ty|thx|thanks|thank\s+you)(\s*[!.:)]*$|\s+(guys|all|everyone|everybody|so\s+much|a\s+lot|for\s+\w+|sammy)\b)/i,                              // "ty guys for coming to taco tuesday"
-  /^see\s+(you|ya)\s+(all|guys|everyone|everybody|tomorrow|later|soon|next|then)\b/i,                                                         // "see you all tomorrow …"
-];
-let ignoreCache = { at: 0, rules: [] };
-function ignoreRule(line) {
-  const t = line.trim();
-  if (!t || t.startsWith("#")) return null;
-  const esc = t.replace(/[.+^${}()|[\]\\?]/g, "\\$&").replace(/\*/g, ".*");
-  try { return new RegExp(t.includes("*") ? `^${esc}$` : esc, "i"); } catch { return null; }
-}
-async function loadIgnoreRules(ctx) {
-  if (Date.now() - ignoreCache.at < DB_CACHE_MS) return ignoreCache.rules;
-  const refresh = async () => {
-    try {
-      const r = await fetch(IGNORE_URL);
-      ignoreCache = { at: Date.now(), rules: r.ok ? (await r.text()).split("\n").map(ignoreRule).filter(Boolean) : [] };
-    } catch { ignoreCache.at = Date.now(); }
-  };
-  if (ignoreCache.at && ctx && typeof ctx.waitUntil === "function") { ctx.waitUntil(refresh()); ignoreCache.at = Date.now(); return ignoreCache.rules; }
-  await refresh();
-  return ignoreCache.rules;
-}
-async function isGameNotice(text, ctx) {
-  const t = String(text || "").trim();
-  if (!t || t.includes("?")) return false;
-  if (NOTICE_PATTERNS.some(re => re.test(t))) return true;
-  const rules = await loadIgnoreRules(ctx);
-  return rules.some(re => re.test(t));
-}
-
 // ── Semantik: Tokens, Stopwörter, Stemming ───────────────────
 const STOPWORDS = new Set(["what","which","is","are","was","were","the","a","an","of","in","on","at","to","for","did","does","do","this","that","it","its","and","please","pls","tell","whats"]);
 const TOKEN_ALIAS = { whos: ["who"], wheres: ["where"], hows: ["how"], im: ["i", "am"] };
@@ -1299,11 +1258,6 @@ export default {
     const userId = typeof body.userId === "string" && body.userId.trim()
       ? body.userId.trim().toLowerCase()
       : "sammy";
-
-    // Spiel-Meldungen ("Sammy added … stock", "You locked your base …"): keine KI, kein unknown.txt, leere Antwort
-    if (await isGameNotice(question, ctx)) {
-      return json({ ignored: true, answer: "", answers: [], provider: "ignored", confidence: 0 }, 200);
-    }
 
     // ── Listener-Modus: Sammys Nachrichten still mitlesen und Fakten speichern ──
     // Antwortet sofort, die KI arbeitet im Hintergrund (ctx.waitUntil) und blockiert keine Riddle-Antworten.
