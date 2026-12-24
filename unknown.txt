@@ -44,3 +44,4 @@
 2026-12-24 | W I see a lot of people getting the wish token || nearest: wish token = WISHTOKEN ; the wish token = WISHTOKEN
 2026-12-24 | btw after u make a wish santa will deliver it on the 25th :P || nearest: santa machine = SANTAFUSE ; santa fuse = SANTAFUSE
 2026-12-24 | the krampus merchant will offer you 3 random base skins or gears || nearest: base skin = 1OF1 ; krampus = KRAMPUS
+2026-12-24 | and you will get a random discount on them each time it refreshes || nearest: what do you get on halloween = CANDY ; how do you get draculino = REDCARPET
