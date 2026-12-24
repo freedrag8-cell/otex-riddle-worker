@@ -24568,3 +24568,8 @@ what was the first reskin of digi narwhal = JOLLYNARWHAL
 best brainrot out of the ice fishing event = JOLLYNARWHAL
 second best brainrot out of the ice fishing event = RUDOLEDON
 third best brainrot out of the ice fishing event = CHILLINCHILLI 
+best brainrot out of the candy cane shop = 
+LAYUMMYCOMBINASION 
+second best brainrot out of the candy cane shop = SAMMYNISANTANINI
+third best brainrot out of the candy cane shop = LAGINGERGRANDE
+baddest brainrot out of the candy cane shop = NUTCRACKOTURBOEXPRESS
