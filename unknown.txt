@@ -88,3 +88,4 @@
 2026-12-24 | Someone is stealing your Chicleteira Bicicleteira || nearest: steal a brainrot release = MAY2025 ; steal a brainrot release release = MAY2025
 2026-12-24 | You locked your base for 230 Seconds! || nearest: second fuse = WITCHFUSE ; second best = STRAWBERRYELEPHANT
 2026-12-24 | Sammy added 15,000 stock to La Ginger Grande at the Candy Cane Shop! || nearest: la ginger grande candy canes = 1500 ; la ginger grande shop = CANDYCANESHOP
+2026-12-24 | Sammy added 1,500 stock to Sammyni Santanini at the Candy Cane Shop! || nearest: 1 of 1 = 1OF1 ; sammy = SAMMY
