@@ -94,3 +94,4 @@
 2026-12-24 | and W elephant from conveyor || nearest: what update is strawberry elephant from = 14 ; traits on conveyor belt = NO
 2026-12-24 | should i add 100 dragons to conveyor || nearest: dragon = DRAGONCANNELLONI ; what is a dragon = MYTHICALCREATURE
 2026-12-24 | or 50 conveyor 50 fuse || nearest: fuse = LAFUSEMACHINE ; update 50 = BACKROOMS
+2026-12-24 | Sammy added a limited Dragon Cannelloni to Santa's Conveyor! || nearest: cannelloni = DRAGONCANNELLONI ; sammy = SAMMY
