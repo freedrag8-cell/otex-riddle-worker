@@ -12,3 +12,4 @@
 2026-12-25 | the christmas wheel is out now || nearest: christmas fuse = CHRISTMASFUSE ; what la grande reskin came out for christmas = LAGINGERGRANDE
 2026-12-25 | so you guys can spend candy canes there if youd like || nearest: likes = TACOS ; candy = CANDY
 2026-12-25 | good luck getting the premium star block with the trait || nearest: good = DIVINE ; which mutation is good = DIVINE
+2026-12-25 | guys dont kill me but hasted said people have too much candy farmed || nearest: candy = CANDY ; tell me the year = 2026
