@@ -69,3 +69,4 @@
 2026-12-25 | ill do a puggy code now since i didnt do one earlier || nearest: trait puggy = RAININGMONEY ; los puggies = LOSPUGGIES
 2026-12-25 | omg is this always the same guy asking for egypt trait || nearest: traits update = 5 ; traits year = 2025
 2026-12-25 | i feel like ive ran it a lot || nearest: likes = TACOS ; mutation i like the most = YINGYANG
+2026-12-25 | If u got an eclipse one i wanna see || nearest: eclipse release = OCTOBER2026 ; eclipse year = 2026
