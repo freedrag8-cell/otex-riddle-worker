@@ -1309,50 +1309,6 @@ async function listenAndStore(env, userId, text) {
 }
 
 // ── Main Handler ──────────────────────────────────────────────
-
-// ── Live-Event-Board: der Redeemer schickt das Board (aus dem Spiel gelesen) mit der Frage mit ──
-// board = [{ name, state: "active"|"start", startsIn (Sek.), endsIn, clock }]
-function boardAnswer(question, board) {
-  if (!Array.isArray(board) || !board.length) return null;
-  const q = String(question).toLowerCase();
-  if (!/\bevents?\b/.test(q)) return null;
-  if (/\b(update|added|mutation|mutations|gives?|obtain|obtainable|reskin|brainrots?|exist)\b/.test(q)) return null;
-  const evs = board.filter(e => e && typeof e.name === "string").slice(0, 80);
-  const compact = n => n.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  const uniq = list => [...new Set(list.map(e => compact(e.name)).filter(Boolean))];
-  const startEvs = evs.filter(e => e.state === "start" && Number.isFinite(e.startsIn));
-  const h = q.match(/(\d+)\s*(?:h|hr|hrs|hour|hours)\b/);
-  const m = q.match(/(\d+)\s*(?:m|min|mins|minute|minutes)\b/);
-  const dur = (h || m) ? (h ? Number(h[1]) * 3600 : 0) + (m ? Number(m[1]) * 60 : 0) : null;
-
-  // "which event is happening in 1h and 10 mins" -> Event, dessen Start-Countdown am naechsten an dieser Zeit liegt
-  if (dur !== null && startEvs.length && /(happen|start|begin|on the board|will be|going to|next|upcoming|\bin\b)/.test(q)) {
-    let best = null, bestDiff = Infinity;
-    for (const e of startEvs) {
-      const d = Math.abs(e.startsIn - dur);
-      if (d < bestDiff) { bestDiff = d; best = e; }
-    }
-    if (!best) return null;
-    const group = startEvs.filter(e => e.startsIn === best.startsIn);
-    const out = uniq(group);
-    return out.length ? out : null;
-  }
-
-  // "what is the next event" -> frueheste Startzeit
-  if (dur === null && startEvs.length && /\b(next|upcoming)\b/.test(q)) {
-    const first = Math.min(...startEvs.map(e => e.startsIn));
-    const out = uniq(startEvs.filter(e => e.startsIn === first));
-    return out.length ? out : null;
-  }
-
-  // "which event is active right now"
-  if (dur === null && /(right now|\bnow\b|\bcurrently\b|\bcurrent event\b|\bactive event\b)/.test(q) && /\b(which|what)\b/.test(q)) {
-    const out = uniq(evs.filter(e => e.state === "active"));
-    return out.length ? out : null;
-  }
-  return null;
-}
-
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
@@ -1395,12 +1351,6 @@ export default {
     if (match) {
       suffix = match[1];
       question = question.slice(0, match.index).trim();
-    }
-
-    // Live-Event-Board (vom Redeemer mitgeschickt)
-    if (body.board) {
-      const bAns = boardAnswer(question, body.board);
-      if (bAns) return replyAnswers(bAns, suffix, "event-board", 100);
     }
 
     const kv = env.TEMP_MEMORY || null;
