@@ -89,3 +89,4 @@
 2026-12-25 | should i keep phantom for this restock || nearest: phantom = PHANTOM ; phantom mutation = PHANTOM
 2026-12-25 | ok im gonna let u guys vote on this last riddle || nearest: who am i = SPYDERSAMMY ; who am i = SAMMY
 2026-12-25 | i forgot i have a command for this || nearest: what mouse do i have = LOGITECHG502 ; which mouse do i have = LOGITECHG502
+2026-12-25 | guys what if i told u i have something where i can make a code 50/50 || nearest: update 50 = BACKROOMS ; what is update 50 = BACKROOMS
