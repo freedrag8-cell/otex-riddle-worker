@@ -17,3 +17,4 @@
 2026-12-25 | u guys wont hate me right || nearest: hates = FMLY ; tell me the year = 2026
 2026-12-25 | ik u guys love me and u wont hate me || nearest: hates = FMLY ; tell me the year = 2026
 2026-12-25 | right? || nearest: what mutation was released right after candy = LAVA ; what mutation was released right after divine = CYBER
+2026-12-25 | no way people are saying yes we will hate u || nearest: hates = FMLY ; what year are we on = 2026
