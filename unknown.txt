@@ -89,3 +89,4 @@
 2026-12-25 | bc hydra reindeer just sold out || nearest: reindeer = REINDEER ; hydra = HYDRASERPENT
 2026-12-25 | ill do a big spam before we migrate || nearest: what year are we on = 2026 ; which year are we in = 2026
 2026-12-25 | uhhh the buildings are in the way of the map || nearest: what is new on the map = NORTHPOLE ; what is the new place on the map = NORTHPOLE
+2026-12-25 | wow santa santa santa is also sold out o_O || nearest: santa machine = SANTAFUSE ; santa fuse = SANTAFUSE
