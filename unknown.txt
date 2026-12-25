@@ -75,3 +75,4 @@
 2026-12-25 | germany for moka since he got a krampus || nearest: krampus = KRAMPUS ; krampus update = 78
 2026-12-25 | UGH IM STRUGGLING WITH THE RIDDLE || nearest: who am i = SPYDERSAMMY ; who am i = SAMMY
 2026-12-25 | wow W moka he got the germany trait on his krampus || nearest: krampus = KRAMPUS ; krampus update = 78
+2026-12-25 | what limited quantity brainrot released today? and how much total stock is it || parts=2 | nearest: today brainrot = HYDRASERPENT ; todays brainrot = HYDRASERPENT
