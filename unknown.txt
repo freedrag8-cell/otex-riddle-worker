@@ -80,3 +80,4 @@
 2026-12-25 | Move closer to the ice fishing hole! || nearest: ice bee = ICEBEE ; best brainrot out of the ice fishing event = JOLLYNARWHAL
 2026-12-25 | dont talk about nova like that || nearest: likes = TACOS ; sammy likes to do reskins = YES
 2026-12-25 | ON CHRISTMAS? || nearest: christmas fuse = CHRISTMASFUSE ; christmas la grande = LAGINGERGRANDE
+2026-12-25 | is fishing is back on btw || nearest: what update was fishing added = 25 ; what update added fishing = 25
