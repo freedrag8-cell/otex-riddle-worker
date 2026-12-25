@@ -38,3 +38,4 @@
 2026-12-25 | what price do u guys want the cheaper one? || nearest: what do zombies want = BRAINS ; puppetmaster price = 12500
 2026-12-25 | we'll have another cheaper one dw || nearest: how many one of one = 155 ; what does a snake have = SCALES
 2026-12-25 | next mutation chat? || nearest: what is the next mutation after candy = LAVA ; what was the next mutation after candy = LAVA
+2026-12-25 | anyone get #1-100 for the hydra reindeer || nearest: reindeer = REINDEER ; hydra = HYDRASERPENT
