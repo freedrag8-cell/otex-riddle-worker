@@ -25,3 +25,4 @@
 2026-12-25 | one of the brainrots is obtained from a previous craft machine || nearest: craft machine = SEPTEMBER2025 ; craft = SEPTEMBER2025
 2026-12-25 | ok ima do a restock then we can do a code || nearest: what year are we on = 2026 ; which year are we in = 2026
 2026-12-25 | see even with the higher prices they got sniped || nearest: puppetmaster price = 12500 ; keyman price = 590M
+2026-12-25 | someone is asking how much the next limited stock will cost || nearest: how much did puppetmaster cost = 12500 ; what was the first limited stock brainrot = LAEXTINCTGRANDE
