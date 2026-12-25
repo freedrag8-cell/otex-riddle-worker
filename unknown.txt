@@ -81,3 +81,4 @@
 2026-12-25 | he gave one of them his trait || nearest: traits update = 5 ; traits year = 2025
 2026-12-25 | looks cool in the sponge trait W || nearest: sari sponge trait = SARISPONGETRAIT ; sari sponge trait update = UPDATE77
 2026-12-25 | Whats the Best brwinrot and how old am I || parts=2 | nearest: how old = 24 ; best brainrot = STRAWBERRYELEPHANT
+2026-12-25 | What is the new limited quantity and how much are in stock || parts=2 | nearest: what was the first limited quantity brainrot = LAEXTINCTGRANDE ; what is the first limited quantity brainrot = LAEXTINCTGRANDE
