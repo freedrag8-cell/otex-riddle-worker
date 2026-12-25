@@ -36,3 +36,4 @@
 2026-12-25 | You need more room in your base to buy a brainrot. || nearest: what brainrot do you need for new ritual = MONEYMONEYPUGGY ; what brainrot do you need for the new ritual = MONEYMONEYPUGGY
 2026-12-25 | should i add some dragons to the conveyor || nearest: dragon = DRAGONCANNELLONI ; what is a dragon = MYTHICALCREATURE
 2026-12-25 | lava is now on btw || nearest: lava = LAVA ; what is lava = MOLTEDROCK
+2026-12-25 | 100 dragons added to the conveyor make sure u guys open gifts || nearest: dragon = DRAGONCANNELLONI ; what is a dragon = MYTHICALCREATURE
