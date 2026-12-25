@@ -1308,6 +1308,25 @@ async function listenAndStore(env, userId, text) {
   }
 }
 
+
+// ── Spiel-Scan (sab_scanner.lua) → scan_<label>.txt im GitHub-Repo ─────────
+async function saveScan(env, label, data) {
+  const safe = String(label || "main").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 30) || "main";
+  const path = `scan_${safe}.txt`;
+  const apiBase = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${path}`;
+  const headers = { "Authorization": `Bearer ${env.GITHUB_TOKEN}`, "Accept": "application/vnd.github+json", "User-Agent": "OTEX-Worker" };
+  let sha = null;
+  const getResp = await fetch(apiBase, { headers });
+  if (getResp.ok) { sha = (await getResp.json()).sha; }
+  const bytes = new TextEncoder().encode(String(data));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  const putBody = { message: `scan: ${safe} (${bytes.length} bytes)`, content: btoa(bin), branch: GITHUB_BRANCH };
+  if (sha) putBody.sha = sha;
+  const putResp = await fetch(apiBase, { method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(putBody) });
+  return { ok: putResp.ok, status: putResp.status, file: path, bytes: bytes.length };
+}
+
 // ── Main Handler ──────────────────────────────────────────────
 export default {
   async fetch(request, env, ctx) {
@@ -1325,6 +1344,15 @@ export default {
     let body;
     try { body = await request.json(); }
     catch { return json({ error: "Invalid JSON" }, 400); }
+
+    // Spiel-Scan vom Lua-Scanner: Text wird als scan_<label>.txt ins Repo geschrieben (optional geschützt durch SCAN_KEY)
+    if (body.mode === "scan") {
+      if (!env.GITHUB_TOKEN) return json({ error: "no github token" }, 500);
+      if (env.SCAN_KEY && body.key !== env.SCAN_KEY) return json({ error: "forbidden" }, 403);
+      if (typeof body.data !== "string" || body.data.length < 20) return json({ error: "no data" }, 400);
+      try { return json(await saveScan(env, body.label, body.data.slice(0, 900000)), 200); }
+      catch (e) { return json({ error: String(e).slice(0, 200) }, 500); }
+    }
 
     let question = typeof body.question === "string" ? body.question.trim() : "";
     if (!question) return json({ error: "No question provided" }, 400);
