@@ -86,3 +86,4 @@
 2026-12-25 | When is my birthday, whats my favorite brainrot. || nearest: what is my favorite brainrot = MEOWL ; whats my favorite brainrot = MEOWL
 2026-12-25 | What event is happening rn || nearest: what happened to bros machine = REMOVEDINUPDATE78 ; best mutation rn = CRYSTAL
 2026-12-25 | You need more room in your base to buy a brainrot. || nearest: what brainrot do you need for new ritual = MONEYMONEYPUGGY ; what brainrot do you need for the new ritual = MONEYMONEYPUGGY
+2026-12-25 | bc hydra reindeer just sold out || nearest: reindeer = REINDEER ; hydra = HYDRASERPENT
