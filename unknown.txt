@@ -91,3 +91,4 @@
 2026-12-25 | i forgot i have a command for this || nearest: what mouse do i have = LOGITECHG502 ; which mouse do i have = LOGITECHG502
 2026-12-25 | guys what if i told u i have something where i can make a code 50/50 || nearest: update 50 = BACKROOMS ; what is update 50 = BACKROOMS
 2026-12-25 | so if u get the code u have 50% chance of getting jolly narwhal and 50% festivora || nearest: narwhal = DIGINARWHAL ; what is jolly narwhal a reskin of = DIGINARWHAL
+2026-12-25 | now i need a riddle || nearest: middle name = BRAKTA ; my middle name = BRAKTA
