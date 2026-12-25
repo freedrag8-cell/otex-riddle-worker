@@ -79,3 +79,4 @@
 2026-12-25 | if yall got it i wanna see || nearest: brainrot that got remove = TUNGTUNGTUNGSAHUR ; brainrot that got removed = TUNGTUNGTUNGSAHUR
 2026-12-25 | wow sari got 3 hydra reindeers || nearest: reindeer = REINDEER ; hydra = HYDRASERPENT
 2026-12-25 | he gave one of them his trait || nearest: traits update = 5 ; traits year = 2025
+2026-12-25 | looks cool in the sponge trait W || nearest: sari sponge trait = SARISPONGETRAIT ; sari sponge trait update = UPDATE77
