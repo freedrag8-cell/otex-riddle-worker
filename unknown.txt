@@ -15,3 +15,4 @@
 2026-12-25 | wait lemme join a new server rq one sec || nearest: new brainrot = HYDRASERPENT ; 95m sec = LAFUSEMACHINE
 2026-12-25 | i might have some bad news || nearest: bad = CURSED ; which mutation is bad = CURSED
 2026-12-25 | u guys wont hate me right || nearest: hates = FMLY ; tell me the year = 2026
+2026-12-25 | ik u guys love me and u wont hate me || nearest: hates = FMLY ; tell me the year = 2026
