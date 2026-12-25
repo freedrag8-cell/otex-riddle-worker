@@ -55,3 +55,4 @@
 2026-12-25 | what mutation next? for the next restock || parts=2 | nearest: what is the next mutation after candy = LAVA ; what was the next mutation after candy = LAVA
 2026-12-25 | guys i cant restock the merchant limited quantity || nearest: what was the first limited quantity brainrot = LAEXTINCTGRANDE ; what is the first limited quantity brainrot = LAEXTINCTGRANDE
 2026-12-25 | those will never be restocked but we'll add 2 more today and ill do another mini admin abuse if yall want to farm them || nearest: added in todays admin abuse = LUPAANDLIPA ; today admin abuse = HYDRASERPENT
+2026-12-25 | what should i do a code for now || nearest: number i always put at code = 67 ; number i always put at codes = 67
