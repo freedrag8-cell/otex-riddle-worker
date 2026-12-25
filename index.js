@@ -903,6 +903,7 @@ async function storeMemory(kv, userId, category, value) {
       createdAt: now,
       expiresAt: now + MEMORY_TTL_MS
     }), { expirationTtl: MEMORY_TTL_SECONDS });
+    memCache.clear();
     // Angekommen: ist der neue Standort das gespeicherte Ziel, ist das Ziel erledigt (sonst widersprechen sich beide)
     if (category === "location") {
       try {
@@ -918,7 +919,17 @@ async function storeMemory(kv, userId, category, value) {
   }
 }
 
+// KV spart Operationen: Gedaechtnis 30 s im Arbeitsspeicher halten (kostenloses Cloudflare-Limit: 1000 list/put pro Tag)
+const memCache = new Map();
 async function getAllMemories(kv, userId) {
+  if (!kv) return [];
+  const hit = memCache.get(userId);
+  if (hit && Date.now() - hit.at < 30000) return hit.rows;
+  const rows = await getAllMemoriesKV(kv, userId);
+  memCache.set(userId, { at: Date.now(), rows });
+  return rows;
+}
+async function getAllMemoriesKV(kv, userId) {
   if (!kv) return [];
   try {
     const prefix = `mem:${userId}:`;
@@ -1273,21 +1284,24 @@ function analyzeUnknown(retr, needs) {
 
 // ── Listener: eigene KI-Abfrage nur zum Speichern ────────────
 let lastListenAt = 0;
+const seenListen = new Map();
 async function listenAndStore(env, userId, text) {
   const kv = env.TEMP_MEMORY || null;
   const slots = getGeminiSlots(env);
   const ownKey = env.GEMINI_KEY_LISTEN && env.GEMINI_KEY_LISTEN.length > 5 ? env.GEMINI_KEY_LISTEN : null;
   if (!kv || (!slots.length && !ownKey)) return;
+  if (env.LISTEN_OFF === "1") return;                 // Notausschalter (Variable LISTEN_OFF = 1)
   text = String(text).replace(/\s+/g, " ").trim().slice(0, 300);
   if (text.length < 8 || text.includes("?")) return; // Fragen/Riddles nie speichern
   const now = Date.now();
-  if (now - lastListenAt < 800) return; // sanfte Drosselung gegen Spam
+  if (now - lastListenAt < 8000) return; // Drosselung: hoechstens eine Auswertung alle 8 s (schont Gemini-Limit und KV)
   lastListenAt = now;
 
-  // Dieselbe Nachricht nicht doppelt auswerten (60 s)
-  const seenKey = `seen:${userId}:${text.toLowerCase().slice(0, 80)}`;
-  if (await kv.get(seenKey)) return;
-  await kv.put(seenKey, "1", { expirationTtl: 60 });
+  // Dieselbe Nachricht nicht doppelt auswerten (60 s) - im Arbeitsspeicher, nicht in KV
+  const seenKey = `${userId}:${text.toLowerCase().slice(0, 80)}`;
+  for (const [k, t] of seenListen) if (now - t > 60000) seenListen.delete(k);
+  if (seenListen.has(seenKey)) return;
+  seenListen.set(seenKey, now);
 
   // Backup-Modell/-Key zuerst, damit das Haupt-Modell für Riddles frei bleibt
   const order = (slots.length ? orderedSlots(slots).slice().reverse() : []);
@@ -1309,6 +1323,125 @@ async function listenAndStore(env, userId, text) {
 }
 
 // ── Main Handler ──────────────────────────────────────────────
+
+// ── Live-Exists: der Exist-Tracker (Lua-Script im Trade Plaza) schickt alle Exist-Zahlen, der Worker legt sie in KV ab ──
+// snapshot = { ts, data: { "Brainrot Name": { t: total, m: { Gold: n, None: n, YinYang: n, … } } } }
+const SNAP_KEY = "exist_snapshot";
+let snapCache = { at: 0, snap: null };
+async function getExistSnapshot(env) {
+  if (!env || !env.TEMP_MEMORY || env.EXIST_LIVE !== "1") return null;   // Live-Exists nur, wenn die Variable EXIST_LIVE = 1 gesetzt ist
+  if (Date.now() - snapCache.at < 30000) return snapCache.snap;
+  snapCache.at = Date.now();
+  try { snapCache.snap = await env.TEMP_MEMORY.get(SNAP_KEY, "json"); } catch (e) { console.error(`[SNAP] ${e}`); }
+  return snapCache.snap;
+}
+const SNAP_MUT = { none: "base", yinyang: "yin yang" };
+function snapMutWord(m) { const k = String(m).toLowerCase(); return SNAP_MUT[k] || k; }
+// Schreibt die Live-Zahlen in die vorhandenen Exist-Zeilen der DB (gleiche Schlüssel, nur der Wert wird ersetzt).
+function applyExistSnapshot(text, snap) {
+  const norm = n => String(n).toLowerCase().replace(/['’`]/g, "").replace(/\s+/g, " ").trim();
+  const rows = new Map();                                    // name → { total, base, gold, … }
+  for (const [n, v] of Object.entries(snap.data || {})) {
+    if (!v || !Number.isFinite(Number(v.t))) continue;
+    const row = { total: Number(v.t) };
+    for (const [m, c] of Object.entries(v.m || {})) if (Number.isFinite(Number(c))) row[snapMutWord(m)] = Number(c);
+    rows.set(norm(n), row);
+  }
+  const names = [...rows.keys()].sort((x, y) => y.length - x.length);
+  const MUTS = ["yin yang", "ying yang", "yinyang", ...EXIST_MUTS.filter(m => m !== "base" && m !== "yin yang"), "base", "normal"];
+  const FILL = new Set("how many much total exist exists does do have has what are is the of from for in a an".split(" "));
+  const seen = new Set();
+  const out = [];
+  for (const line of text.split("\n")) {
+    const eq = line.indexOf("=");
+    if (eq === -1) { out.push(line); continue; }
+    const key = norm(line.slice(0, eq));
+    const val = line.slice(eq + 1).trim();
+    if (!/\bexists?\b/.test(key) || !/^\d+$/.test(val)) { out.push(line); continue; }
+    // Brainrot-Name in der Frage suchen (laengster Name zuerst), Rest muss nur aus Fuellwoertern + EINER Mutation bestehen
+    const padded = ` ${key} `;
+    let name = null, rest = "";
+    for (const n of names) {
+      const at = padded.indexOf(` ${n} `);
+      if (at !== -1) { name = n; rest = (padded.slice(0, at) + " " + padded.slice(at + n.length + 1)).replace(/\s+/g, " ").trim(); break; }
+    }
+    if (!name) { out.push(line); continue; }
+    let r = ` ${rest} `, mut = null, bad = false;
+    for (const mw of MUTS) {
+      if (r.includes(` ${mw} `)) { if (mut) { bad = true; break; } mut = mw === "normal" ? "base" : (mw === "ying yang" || mw === "yinyang") ? "yin yang" : mw; r = r.replace(` ${mw} `, " "); }
+    }
+    if (bad) { out.push(line); continue; }
+    if (r.trim().split(" ").filter(Boolean).some(w => !FILL.has(w))) { out.push(line); continue; }
+    seen.add(name);
+    const row = rows.get(name);
+    const nv = mut ? (row[mut] || 0) : row.total;
+    out.push(`${line.slice(0, eq).trimEnd()} = ${nv}`);
+  }
+  // Brainrots, die noch gar nicht in der DB stehen
+  for (const [name, row] of rows) {
+    if (seen.has(name)) continue;
+    out.push(`${name} exist = ${row.total}`, `${name} total exist = ${row.total}`, `${name} total exists = ${row.total}`, `${name} exists total = ${row.total}`);
+    out.push(`${name} base exist = ${row.base || 0}`, `${name} normal exist = ${row.base || 0}`);
+    for (const mw of EXIST_MUTS) if (mw !== "base") out.push(`${name} ${mw} exist = ${row[mw] || 0}`);
+  }
+  return out.join("\n");
+}
+async function loadDBLive(env, ctx) {
+  const db = await loadDB(ctx);
+  let snap = null;
+  try { snap = await getExistSnapshot(env); } catch (e) { console.error(`[SNAP] ${e}`); }
+  if (!snap || !snap.data) return db;
+  if (db._live && db._live.ts === snap.ts) return db._live.db;
+  try {
+    const live = buildDB(applyExistSnapshot(db.text, snap));
+    db._live = { ts: snap.ts, db: live };
+    return live;
+  } catch (e) { console.error(`[SNAP] merge failed: ${e}`); return db; }
+}
+
+// ── Live-Event-Board: der Redeemer schickt das Board (aus dem Spiel gelesen) mit der Frage mit ──
+// board = [{ name, state: "active"|"start", startsIn (Sek.), endsIn, clock }]
+function boardAnswer(question, board) {
+  if (!Array.isArray(board) || !board.length) return null;
+  const q = String(question).toLowerCase();
+  if (!/\bevents?\b/.test(q)) return null;
+  if (/\b(update|added|mutation|mutations|gives?|obtain|obtainable|reskin|brainrots?|exist)\b/.test(q)) return null;
+  const evs = board.filter(e => e && typeof e.name === "string").slice(0, 80);
+  const compact = n => n.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const uniq = list => [...new Set(list.map(e => compact(e.name)).filter(Boolean))];
+  const startEvs = evs.filter(e => e.state === "start" && Number.isFinite(e.startsIn));
+  const h = q.match(/(\d+)\s*(?:h|hr|hrs|hour|hours)\b/);
+  const m = q.match(/(\d+)\s*(?:m|min|mins|minute|minutes)\b/);
+  const dur = (h || m) ? (h ? Number(h[1]) * 3600 : 0) + (m ? Number(m[1]) * 60 : 0) : null;
+
+  // "which event is happening in 1h and 10 mins" -> Event, dessen Start-Countdown am naechsten an dieser Zeit liegt
+  if (dur !== null && startEvs.length && /(happen|start|begin|on the board|will be|going to|next|upcoming|\bin\b)/.test(q)) {
+    let best = null, bestDiff = Infinity;
+    for (const e of startEvs) {
+      const d = Math.abs(e.startsIn - dur);
+      if (d < bestDiff) { bestDiff = d; best = e; }
+    }
+    if (!best) return null;
+    const group = startEvs.filter(e => e.startsIn === best.startsIn);
+    const out = uniq(group);
+    return out.length ? out : null;
+  }
+
+  // "what is the next event" -> frueheste Startzeit
+  if (dur === null && startEvs.length && /\b(next|upcoming)\b/.test(q)) {
+    const first = Math.min(...startEvs.map(e => e.startsIn));
+    const out = uniq(startEvs.filter(e => e.startsIn === first));
+    return out.length ? out : null;
+  }
+
+  // "which event is active right now"
+  if (dur === null && /(right now|\bnow\b|\bcurrently\b|\bcurrent event\b|\bactive event\b)/.test(q) && /\b(which|what)\b/.test(q)) {
+    const out = uniq(evs.filter(e => e.state === "active"));
+    return out.length ? out : null;
+  }
+  return null;
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
@@ -1325,6 +1458,28 @@ export default {
     let body;
     try { body = await request.json(); }
     catch { return json({ error: "Invalid JSON" }, 400); }
+
+    // Exist-Tracker: Lua-Script schickt alle Exist-Zahlen (Trade Plaza), landet in KV
+    if (body.mode === "exist_snapshot") {
+      if (env.SCAN_KEY && body.key !== env.SCAN_KEY) return json({ error: "forbidden" }, 403);
+      if (!env.TEMP_MEMORY) return json({ error: "no kv" }, 500);
+      const d = body.data;
+      if (!d || typeof d !== "object" || Array.isArray(d)) return json({ error: "no data" }, 400);
+      const names = Object.keys(d);
+      if (names.length < 5 || names.length > 600) return json({ error: "bad size" }, 400);
+      const clean = {};
+      for (const n of names) {
+        const v = d[n];
+        if (!v || !Number.isFinite(Number(v.t))) continue;
+        const m = {};
+        for (const [k, c] of Object.entries(v.m || {})) if (Number.isFinite(Number(c))) m[String(k).slice(0, 20)] = Number(c);
+        clean[String(n).slice(0, 60)] = { t: Number(v.t), m };
+      }
+      const snap = { ts: Date.now(), data: clean };
+      await env.TEMP_MEMORY.put(SNAP_KEY, JSON.stringify(snap));
+      snapCache = { at: Date.now(), snap };
+      return json({ ok: true, names: Object.keys(clean).length, ts: snap.ts }, 200);
+    }
 
     let question = typeof body.question === "string" ? body.question.trim() : "";
     if (!question) return json({ error: "No question provided" }, 400);
@@ -1351,6 +1506,12 @@ export default {
     if (match) {
       suffix = match[1];
       question = question.slice(0, match.index).trim();
+    }
+
+    // Live-Event-Board (vom Redeemer mitgeschickt)
+    if (body.board) {
+      const bAns = boardAnswer(question, body.board);
+      if (bAns) return replyAnswers(bAns, suffix, "event-board", 100);
     }
 
     const kv = env.TEMP_MEMORY || null;
@@ -1405,7 +1566,7 @@ export default {
     // Direkter Abgleich ohne KI: Live-Memory → exakt → gleiche Bedeutung/Wörter → Typos → mehrere Teilfragen einzeln
     let db = null;
     try {
-      db = await loadDB(ctx);
+      db = await loadDBLive(env, ctx);
       const memIdx = buildMemoryIndex(memories);
       let direct = withAlts(db, question, await resolvePart(db, question, memIdx));
       // Steht die ganze Frage nicht exakt in der DB, aber sie hat mehrere Teilfragen (; | ? usw.), gewinnt die Zerlegung vor dem unscharfen Gesamt-Treffer
@@ -1420,7 +1581,7 @@ export default {
     try { if (db) retr = retrieveFor(db, question); } catch (e) { console.error(`[RETRIEVE] ${e}`); }
 
     try {
-      if (!db) db = await loadDB(ctx);
+      if (!db) db = await loadDBLive(env, ctx);
       const result = await askAI(question, env, memoryFacts, memories.map(m => m.value), { db, retr, support: retr.support, rejected: [] });
       // Teilweise gelöst: Rest zur Analyse loggen
       if (result.unknown && env.GITHUB_TOKEN) ctx.waitUntil(logUnknown(question, env.GITHUB_TOKEN, analyzeUnknown(retr, result.needs)));
