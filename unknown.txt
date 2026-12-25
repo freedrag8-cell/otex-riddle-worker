@@ -59,3 +59,4 @@
 2026-12-25 | let me check exists actually to see waht doesnt exist || nearest: tell me the year = 2026 ; reskin me = SAMMYNITRUCKINI
 2026-12-25 | ok hasted told me i never ran bloodmoon during a restock || nearest: tell me the year = 2026 ; reskin me = SAMMYNITRUCKINI
 2026-12-25 | is that true chat || nearest: none
+2026-12-25 | apparently we didnt do bloodmoon, candy, and radioactive || nearest: radioactive = RADIOACTIVE ; candy = CANDY
