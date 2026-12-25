@@ -23,3 +23,4 @@
 2026-12-25 | in like 2-3 hours after admin abuse || nearest: admin abuse = JANDEL ; what is admin abuse = ALIMITEDTIMEEVENTWHEREGAMEADMINISTRATORSCANSPAWNCONTENTANDACTIVATESPECIALEVENTSORTRAITS
 2026-12-25 | it requires 2 brainrots and gives you 75% chance || nearest: update 2 = BLOODROT ; what is update 2 = BLOODROT
 2026-12-25 | one of the brainrots is obtained from a previous craft machine || nearest: craft machine = SEPTEMBER2025 ; craft = SEPTEMBER2025
+2026-12-25 | ok ima do a restock then we can do a code || nearest: what year are we on = 2026 ; which year are we in = 2026
