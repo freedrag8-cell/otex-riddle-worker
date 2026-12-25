@@ -137,3 +137,4 @@
 2026-12-25 | someone said TANG CODE TO MAKE UP FOR IT
 2026-12-25 | the new limited quantity drops will be serials
 2026-12-25 | and the quantity sold will vary based on the price
+2026-12-25 | the first one will be the most quantity and cheapest
