@@ -9,3 +9,4 @@
 2026-12-25 | What brainrot gives this base skin? || nearest: base skin = 1OF1 ; op base skin = 1OF1
 2026-12-25 | is it time for the candy cane shop to restock || nearest: candy = CANDY ; best candy cane shop brainrot = LAYUMMYCOMBINASION
 2026-12-25 | ppl have a lot of candy canes farmed how r yall getting this much || nearest: candy = CANDY ; how much is the candy multiplier = 4
+2026-12-25 | the christmas wheel is out now || nearest: christmas fuse = CHRISTMASFUSE ; what la grande reskin came out for christmas = LAGINGERGRANDE
