@@ -1,3 +1,6 @@
+SANTATRON STOCK = 2500
+SANTATRON COSTS = 7499
+OP LIMITED QUANTITY = SANTATRON
 what is the hardest brainrot to get from christmas fuse = KRAMPUS
 what was the hardest brainrot to get from christmas fuse = KRAMPUS
 hardest brainrot from christmas fuse = KRAMPUS
