@@ -1572,6 +1572,11 @@ export default {
       // Steht die ganze Frage nicht exakt in der DB, aber sie hat mehrere Teilfragen (; | ? usw.), gewinnt die Zerlegung vor dem unscharfen Gesamt-Treffer
       if ((!direct || direct.via !== "database") && splitParts(question).length > 1) direct = (await resolveParts(db, question, memIdx)) || direct;
       if (!direct) direct = await resolveParts(db, question, memIdx);
+      // "What is the new op limited quantity": Steht "new/latest/current" nicht in der DB-Zeile, ohne dieses Wort noch einmal suchen
+      if (!direct && /\b(new|newest|newer|latest|current|currently)\b/i.test(question)) {
+        const alt = question.replace(/\b(new|newest|newer|latest|current|currently)\b\s*/gi, "").replace(/\s+/g, " ").trim();
+        if (alt && alt !== question) direct = withAlts(db, alt, await resolvePart(db, alt, memIdx)) || await resolveParts(db, alt, memIdx);
+      }
       if (direct) return replyAnswers(direct.answers, suffix, direct.via, direct.conf);
     } catch (e) {
       console.error(`[OTEX] direct lookup error: ${e}`);
