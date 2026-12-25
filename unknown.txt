@@ -10,3 +10,4 @@
 2026-12-25 | is it time for the candy cane shop to restock || nearest: candy = CANDY ; best candy cane shop brainrot = LAYUMMYCOMBINASION
 2026-12-25 | ppl have a lot of candy canes farmed how r yall getting this much || nearest: candy = CANDY ; how much is the candy multiplier = 4
 2026-12-25 | the christmas wheel is out now || nearest: christmas fuse = CHRISTMASFUSE ; what la grande reskin came out for christmas = LAGINGERGRANDE
+2026-12-25 | so you guys can spend candy canes there if youd like || nearest: likes = TACOS ; candy = CANDY
