@@ -55,3 +55,4 @@
 2026-12-25 | someone said sammy go to the gym || nearest: sammy = SAMMY ; what is go karting = RACING
 2026-12-25 | ITS CHRISTMAS BRO GIVE ME A BREAK || nearest: tell me the year = 2026 ; reskin me = SAMMYNITRUCKINI
 2026-12-25 | what mutation should i run for the next restock || nearest: whats i favorite mutation = YINGYANG ; whats i favourite mutation = YINGYANG
+2026-12-25 | are there any i never ran with restocks || nearest: what was the first ever trait that starts with a = ASTEROID ; what was the first ever trait that started with a = ASTEROID
