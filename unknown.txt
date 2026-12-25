@@ -3,3 +3,4 @@
 2026-12-25 | let me check and make sure it works || nearest: tell me the year = 2026 ; reskin me = SAMMYNITRUCKINI
 2026-12-25 | W hasted? || nearest: none
 2026-12-25 | what brainrot should i do a code for now || nearest: best mutation right now = CRYSTAL ; the best mutation right now = CRYSTAL
+2026-12-25 | W hasted said the base codes work || nearest: new base = EMPEROR ; the new base = EMPEROR
