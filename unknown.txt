@@ -27,3 +27,4 @@
 2026-12-25 | The Backrooms have appeared in the cave! || nearest: backrooms = BACKROOMS ; backrooms day = 9
 2026-12-25 | i see some ppl saying restock should i restock the candy cane shop for the last time ever || nearest: candy = CANDY ; best candy cane shop brainrot = LAYUMMYCOMBINASION
 2026-12-25 | THE LAST CHRISTMAS LIMITED QUANTITY DROPS IN 40 SECONDS || nearest: op limited quantity = SANTATRON ; what was the first limited quantity brainrot = LAEXTINCTGRANDE
+2026-12-25 | this one is the cheaper one with more stock since yall said the others were too high for some peopel || nearest: how many is there one of one brainrots = 155 ; how much is there one of one brainrots = 155
