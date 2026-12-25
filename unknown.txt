@@ -38,3 +38,4 @@
 2026-12-25 | should i do a ketupat code that as a small chance of giving cerberus || nearest: cerberus = RED ; what is the reskin of cerberus = HYDRABUNNY
 2026-12-25 | this next code is 10k total || nearest: next fuse machine = HAUNTEDFUSE ; what is next fuse machine = HAUNTEDFUSE
 2026-12-25 | 99% you get ketupat and 1% cerberus || nearest: cerberus = RED ; 1 of 1 = 1OF1
+2026-12-25 | i see a lot of ppl that got ketupat any cerb? || nearest: ketupat bros exist = 7043 ; ketupat bros total exist = 7043
