@@ -63,3 +63,4 @@
 2026-12-25 | You need 9305 more Candy Canes! || nearest: candy = CANDY ; candy cane la grande = LAGINGERGRANDE
 2026-12-25 | You need 2805 more Candy Canes! || nearest: candy = CANDY ; candy cane la grande = LAGINGERGRANDE
 2026-12-25 | see guys now they arent insta selling out :D || nearest: what did the headless merchant sell = HALLOWEENBRAINROTS ; best mutation right now = CRYSTAL
+2026-12-25 | someone said do a riddle for something good || nearest: good = DIVINE ; which mutation is good = DIVINE
