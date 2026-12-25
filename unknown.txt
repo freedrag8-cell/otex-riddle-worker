@@ -42,3 +42,4 @@
 2026-12-25 | You need more room in your base to steal a brainrot. || nearest: steal a brainrot release = MAY2025 ; steal a brainrot release release = MAY2025
 2026-12-25 | 2 meowls left in fuse || nearest: meowl = MEOWL ; fuse = LAFUSEMACHINE
 2026-12-25 | did santa bring yalls gifts || nearest: santa machine = SANTAFUSE ; santa fuse = SANTAFUSE
+2026-12-25 | he just gave me mine || nearest: tell me the year = 2026 ; reskin me = SAMMYNITRUCKINI
