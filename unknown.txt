@@ -10,3 +10,4 @@
 2026-12-25 | What is my name guys || nearest: my name = SAMMY ; what is my name = SAMMY
 2026-12-25 | this code has no numbers || nearest: number = 67 ; number always code = 67
 2026-12-25 | W everyone that got one || nearest: how many one of one = 155 ; how many one of one brainrots = 155
+2026-12-25 | i see ppl posting both tangs and tictacs || nearest: los tictacs = LOSTICTACS ; los tictacs release = JULY2026
