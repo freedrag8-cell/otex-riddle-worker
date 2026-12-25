@@ -15,3 +15,4 @@
 2026-12-25 | guys dont kill me but hasted said people have too much candy farmed || nearest: candy = CANDY ; tell me the year = 2026
 2026-12-25 | and we need to increase prices again || nearest: what year are we on = 2026 ; which year are we in = 2026
 2026-12-25 | which mutation to run now || nearest: best mutation right now = CRYSTAL ; the best mutation right now = CRYSTAL
+2026-12-25 | RESTOCK TIME? || nearest: tim cheese exist = 61266522 ; what is the reskin of tim cheese = GRIMCHEESE
