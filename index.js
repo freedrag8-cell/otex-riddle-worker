@@ -1308,26 +1308,51 @@ async function listenAndStore(env, userId, text) {
   }
 }
 
+// ── Main Handler ──────────────────────────────────────────────
 
-// ── Spiel-Scan (sab_scanner.lua) → scan_<label>.txt im GitHub-Repo ─────────
-async function saveScan(env, label, data) {
-  const safe = String(label || "main").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 30) || "main";
-  const path = `scan_${safe}.txt`;
-  const apiBase = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${path}`;
-  const headers = { "Authorization": `Bearer ${env.GITHUB_TOKEN}`, "Accept": "application/vnd.github+json", "User-Agent": "OTEX-Worker" };
-  let sha = null;
-  const getResp = await fetch(apiBase, { headers });
-  if (getResp.ok) { sha = (await getResp.json()).sha; }
-  const bytes = new TextEncoder().encode(String(data));
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  const putBody = { message: `scan: ${safe} (${bytes.length} bytes)`, content: btoa(bin), branch: GITHUB_BRANCH };
-  if (sha) putBody.sha = sha;
-  const putResp = await fetch(apiBase, { method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(putBody) });
-  return { ok: putResp.ok, status: putResp.status, file: path, bytes: bytes.length };
+// ── Live-Event-Board: der Redeemer schickt das Board (aus dem Spiel gelesen) mit der Frage mit ──
+// board = [{ name, state: "active"|"start", startsIn (Sek.), endsIn, clock }]
+function boardAnswer(question, board) {
+  if (!Array.isArray(board) || !board.length) return null;
+  const q = String(question).toLowerCase();
+  if (!/\bevents?\b/.test(q)) return null;
+  if (/\b(update|added|mutation|mutations|gives?|obtain|obtainable|reskin|brainrots?|exist)\b/.test(q)) return null;
+  const evs = board.filter(e => e && typeof e.name === "string").slice(0, 80);
+  const compact = n => n.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const uniq = list => [...new Set(list.map(e => compact(e.name)).filter(Boolean))];
+  const startEvs = evs.filter(e => e.state === "start" && Number.isFinite(e.startsIn));
+  const h = q.match(/(\d+)\s*(?:h|hr|hrs|hour|hours)\b/);
+  const m = q.match(/(\d+)\s*(?:m|min|mins|minute|minutes)\b/);
+  const dur = (h || m) ? (h ? Number(h[1]) * 3600 : 0) + (m ? Number(m[1]) * 60 : 0) : null;
+
+  // "which event is happening in 1h and 10 mins" -> Event, dessen Start-Countdown am naechsten an dieser Zeit liegt
+  if (dur !== null && startEvs.length && /(happen|start|begin|on the board|will be|going to|next|upcoming|\bin\b)/.test(q)) {
+    let best = null, bestDiff = Infinity;
+    for (const e of startEvs) {
+      const d = Math.abs(e.startsIn - dur);
+      if (d < bestDiff) { bestDiff = d; best = e; }
+    }
+    if (!best) return null;
+    const group = startEvs.filter(e => e.startsIn === best.startsIn);
+    const out = uniq(group);
+    return out.length ? out : null;
+  }
+
+  // "what is the next event" -> frueheste Startzeit
+  if (dur === null && startEvs.length && /\b(next|upcoming)\b/.test(q)) {
+    const first = Math.min(...startEvs.map(e => e.startsIn));
+    const out = uniq(startEvs.filter(e => e.startsIn === first));
+    return out.length ? out : null;
+  }
+
+  // "which event is active right now"
+  if (dur === null && /(right now|\bnow\b|\bcurrently\b|\bcurrent event\b|\bactive event\b)/.test(q) && /\b(which|what)\b/.test(q)) {
+    const out = uniq(evs.filter(e => e.state === "active"));
+    return out.length ? out : null;
+  }
+  return null;
 }
 
-// ── Main Handler ──────────────────────────────────────────────
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
@@ -1344,15 +1369,6 @@ export default {
     let body;
     try { body = await request.json(); }
     catch { return json({ error: "Invalid JSON" }, 400); }
-
-    // Spiel-Scan vom Lua-Scanner: Text wird als scan_<label>.txt ins Repo geschrieben (optional geschützt durch SCAN_KEY)
-    if (body.mode === "scan") {
-      if (!env.GITHUB_TOKEN) return json({ error: "no github token" }, 500);
-      if (env.SCAN_KEY && body.key !== env.SCAN_KEY) return json({ error: "forbidden" }, 403);
-      if (typeof body.data !== "string" || body.data.length < 20) return json({ error: "no data" }, 400);
-      try { return json(await saveScan(env, body.label, body.data.slice(0, 900000)), 200); }
-      catch (e) { return json({ error: String(e).slice(0, 200) }, 500); }
-    }
 
     let question = typeof body.question === "string" ? body.question.trim() : "";
     if (!question) return json({ error: "No question provided" }, 400);
@@ -1379,6 +1395,12 @@ export default {
     if (match) {
       suffix = match[1];
       question = question.slice(0, match.index).trim();
+    }
+
+    // Live-Event-Board (vom Redeemer mitgeschickt)
+    if (body.board) {
+      const bAns = boardAnswer(question, body.board);
+      if (bAns) return replyAnswers(bAns, suffix, "event-board", 100);
     }
 
     const kv = env.TEMP_MEMORY || null;
