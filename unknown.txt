@@ -78,3 +78,4 @@
 2026-12-26 | all the christmas limited quantity are sold out || missing: confirm if all christmas limiteds are sold out | nearest: op limited quantity = SANTATRON ; what was the first limited quantity brainrot = LAEXTINCTGRANDE
 2026-12-26 | ok guys ill make sure to look at all your feedback dw || missing: please provide a question from the game | nearest: making games = 2013 ; all first traits = TACOASTEROIDNYAN
 2026-12-26 | i wont make u guys lose anything || missing: phrase meaning or matching this; what is the question | nearest: what game did i make = STEALABRAINROT ; making games = 2013
+2026-12-26 | idk if people just wait till last sec to get the last serial or what || missing: serial numbers are not stored in KB | nearest: what does medusa do to people = TURNSTOSTONE ; 95m sec = LAFUSEMACHINE
