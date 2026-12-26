@@ -23,7 +23,7 @@ const MEMORY_TTL_SECONDS = 60 * 60 * 2;
 const MEMORY_TTL_MS      = MEMORY_TTL_SECONDS * 1000;
 
 // ── DB Cache ──────────────────────────────────────────────────
-const DB_CACHE_MS = 5 * 60 * 1000;
+const DB_CACHE_MS = 10 * 1000; // DB alle 10 s neu pruefen (Hintergrund, Index wird nur bei geaenderter DB neu gebaut)
 let dbCache = null;
 
 async function refreshDB() {
@@ -594,13 +594,14 @@ function isBareExist(p) {
   return t.replace(BARE_EXIST_FILLER, " ").replace(/[^a-z0-9]+/g, "").length === 0;
 }
 async function existOfAnswer(db, prev, p, memIdx) {
-  const name = String(prev || "").toLowerCase();
+  // Antwort kann Leerzeichen haben ("DRAGON GINGERINI"): fuer den Namen im DB-Schluessel zusammenziehen
+  const name = String(prev || "").toLowerCase().replace(/\s+/g, "");
   if (!/^[a-z0-9]{4,}$/.test(name)) return null;
   const m = String(p).toLowerCase().match(new RegExp(`\\b(${EXIST_MUT})\\b`));
   const mut = m ? m[1].replace(/\s/g, "") : "total";
   const r = await resolvePart(db, `how many ${mut === "yinyang" ? "yin yang" : mut} ${name} exist`, memIdx);
   if (!r || !String(r.via).startsWith("database")) return null;
-  return { answers: r.answers, via: "database-fuzzy", conf: Math.min(r.conf || 90, 90) };
+  return { answers: r.answers, via: "database-fuzzy", conf: Math.min(r.conf || 90, 90), chained: true };
 }
 
 async function resolveParts(db, question, memIdx) {
@@ -624,7 +625,7 @@ async function resolveParts(db, question, memIdx) {
       : withAlts(db, p, (await resolvePart(db, p, memIdx)) || (await resolveList(db, p, memIdx)) || (await segmentPart(db, p, memIdx)));
     if (!r) return null;
     prevAns = r.answers && r.answers.length ? r.answers[0] : null;
-    if (chain && REF_RE.test(p) && r.via !== "database" && r.via !== "calculator") return null;
+    if (chain && REF_RE.test(p) && r.via !== "database" && r.via !== "calculator" && !r.chained) return null;
     conf = Math.min(conf, r.conf);
     if (r.via !== "database") anyFuzzy = true;
     if (r.via === "temporary-memory") via = "temporary-memory";
