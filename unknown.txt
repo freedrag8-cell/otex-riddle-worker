@@ -53,3 +53,4 @@
 2026-12-26 | how old i am , my cats name and my favorite food || nearest: my cats name = NOVA ; what is my cats name = NOVA
 2026-12-26 | HOW MANY EXIST HAS FESTIVORA || nearest: festivora exists = 143 ; what is festivora a reskin of = ORCHIDOX
 2026-12-26 | What is the best brainrot out of the christmas fuse || nearest: what is the best brainrot in the christmas fuse = KRAMPUS ; best christmas fuse = DRAGONGINGERINI
+2026-12-26 | Which brainrot from this year's christmas fuse would you say is the most valuable one || nearest: christmas fuse brainrots = 16 ; christmas fuse year = 2026
