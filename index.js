@@ -1500,9 +1500,9 @@ function extractLiveLines(text) {
 }
 async function getLiveLines(env, fresh) {
   if (!env || !env.TEMP_MEMORY) return [];
-  if (!fresh && liveCache.lines && Date.now() - liveCache.at < 60000) return liveCache.lines;
+  if (!fresh && liveCache.lines && Date.now() - liveCache.at < 15000) return liveCache.lines;
   try {
-    const v = await env.TEMP_MEMORY.get(LIVE_KEY, "json");
+    const v = await env.TEMP_MEMORY.get(LIVE_KEY, { type: "json", cacheTtl: 30 }); // kuerzer als der KV-Standard (60 s): Aenderungen/Loeschungen kommen schneller an
     liveCache = { at: Date.now(), lines: Array.isArray(v) ? v : [] };
   } catch (e) {
     console.error(`[LIVE] read error: ${e}`);
