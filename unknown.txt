@@ -55,3 +55,4 @@
 2026-12-26 | What is the best brainrot out of the christmas fuse || nearest: what is the best brainrot in the christmas fuse = KRAMPUS ; best christmas fuse = DRAGONGINGERINI
 2026-12-26 | Which brainrot from this year's christmas fuse would you say is the most valuable one || nearest: christmas fuse brainrots = 16 ; christmas fuse year = 2026
 2026-12-26 | what is the best brainrot from old christmas fuse and how many exist of it || parts=2 | nearest: what is the best brainrot from old christmas fuse = DRAGON GINGERINI ; what is the best brainrot from the old christmas fuse = DRAGON GINGERINI
+2026-12-26 | what is the best brainrot from old christmas fuse and how many exist does it have || parts=2 | nearest: what is the best brainrot from old christmas fuse = DRAGON GINGERINI ; what is the best brainrot from the old christmas fuse = DRAGON GINGERINI
