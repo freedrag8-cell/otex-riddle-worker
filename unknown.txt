@@ -75,3 +75,4 @@
 2026-12-26 | if i can add something to fishing || missing: what can be added to fishing | nearest: what update added fishing = 25 ; which update added fishing = 25
 2026-12-26 | i dont think ive done that before || missing: state what you have not done before | nearest: what did i create = STEALABRAINROT ; what mutation was before candy = BLOODROT
 2026-12-26 | what should i add || nearest: what did i create = STEALABRAINROT ; whats i favorite mutation = YINGYANG
+2026-12-26 | all the christmas limited quantity are sold out || missing: confirm if all christmas limiteds are sold out | nearest: op limited quantity = SANTATRON ; what was the first limited quantity brainrot = LAEXTINCTGRANDE
