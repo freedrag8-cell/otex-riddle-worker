@@ -1558,6 +1558,38 @@ function boardAnswer(question, board) {
   return null;
 }
 
+// ── Live-Stock (Limited-Items): der Redeemer schickt die im Spiel gelesenen Limited-Anzeigen mit der Frage mit ──
+// stock = [{ name, kind: "stock"|"left"|"sold", left, total }]   (Santatron #1323: left 1178, total 2500)
+// exists = total - left (so viele wurden schon gekauft); "left/remaining/available" = left. Sold out mit bekanntem Total: exists = total.
+function stockAnswer(question, stock) {
+  if (!Array.isArray(stock) || !stock.length) return null;
+  const q = " " + String(question).toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim() + " ";
+  if (/\b(time|long|timer|restock|restocking|drop|when|cost|costs|price|robux|stock)\b/.test(q)) return null;
+  if (/\b(gold|golden|diamond|rainbow|lava|candy|bloodrot|radioactive|galaxy|yin|yang|yinyang|cursed|divine|celestial|base|normal|mutation|mutations)\b/.test(q)) return null;
+  const wantLeft = /\b(left|remaining|remain|available|still)\b/.test(q);
+  const wantExist = /\b(exist|exists|existing|sold|bought|purchased)\b/.test(q);
+  if (!wantLeft && !wantExist) return null;
+  let best = null;
+  for (const e of stock.slice(0, 60)) {
+    if (!e || typeof e.name !== "string") continue;
+    const base = e.name.toLowerCase().replace(/#\s*\d+/g, "").replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+    if (base.length < 3 || !q.includes(" " + base + " ")) continue;
+    if (!best || base.length > best.base.length) best = { base, e };
+  }
+  if (!best) return null;
+  const e = best.e;
+  const left = Number(e.left), total = Number(e.total);
+  if (e.kind === "sold") {
+    if (wantExist && !wantLeft && Number.isFinite(total) && total > 0) return [String(total)];
+    if (wantLeft && !wantExist) return ["0"];
+    return null;
+  }
+  if (!Number.isFinite(left) || left < 0) return null;
+  if (wantLeft) return [String(Math.floor(left))];
+  if (Number.isFinite(total) && total >= left && total > 0) return [String(Math.floor(total - left))];
+  return null;
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
@@ -1660,6 +1692,12 @@ export default {
     if (body.board) {
       const bAns = boardAnswer(question, body.board);
       if (bAns) return replyAnswers(bAns, suffix, "event-board", 100);
+    }
+
+    // Live-Stock der Limited-Items (vom Redeemer mitgeschickt)
+    if (body.stock) {
+      const sAns = stockAnswer(question, body.stock);
+      if (sAns) return replyAnswers(sAns, suffix, "limited-stock", 100);
     }
 
     const kv = env.TEMP_MEMORY || null;
