@@ -919,15 +919,20 @@ async function storeMemory(kv, userId, category, value) {
   }
 }
 
-// KV spart Operationen: Gedaechtnis 30 s im Arbeitsspeicher halten (kostenloses Cloudflare-Limit: 1000 list/put pro Tag)
+// Letzten bekannten Stand der Erinnerungen merken: ist KV gesperrt (Cloudflare-Tageslimit), wird er weiterbenutzt
 const memCache = new Map();
 async function getAllMemories(kv, userId) {
   if (!kv) return [];
   const hit = memCache.get(userId);
-  if (hit && Date.now() - hit.at < 30000) return hit.rows;
-  const rows = await getAllMemoriesKV(kv, userId);
-  memCache.set(userId, { at: Date.now(), rows });
-  return rows;
+  try {
+    const rows = await getAllMemoriesKV(kv, userId);
+    memCache.set(userId, { at: Date.now(), rows });
+    return rows;
+  } catch (e) {
+    // KV gesperrt/Fehler: lieber die zuletzt bekannten Erinnerungen (max. 2 h alt) benutzen als gar keine
+    if (hit && Date.now() - hit.at < MEMORY_TTL_MS) return hit.rows;
+    return [];
+  }
 }
 async function getAllMemoriesKV(kv, userId) {
   if (!kv) return [];
@@ -947,7 +952,7 @@ async function getAllMemoriesKV(kv, userId) {
     return rows.filter(Boolean).sort((x, y) => y.createdAt - x.createdAt);
   } catch (e) {
     console.error(`[MEMORY] read error: ${e}`);
-    return [];
+    throw e;
   }
 }
 
@@ -1287,6 +1292,17 @@ let lastListenAt = 0;
 const seenListen = new Map();
 async function listenAndStore(env, userId, text) {
   const kv = env.TEMP_MEMORY || null;
+  // Live-Datenbank: eindeutige Aussagen (Exists, "after X i'm going to Y") ohne KI speichern
+  if (kv && env.LIVE_OFF !== "1") {
+    try {
+      const liveLines = extractLiveLines(text);
+      if (liveLines.length) {
+        const saved = await addLiveLines(env, liveLines);
+        console.log(`[LIVE] ${saved ? "stored" : "unchanged"}: ${liveLines.slice(0, 2).map(l => `${l.k} = ${l.v}`).join(" ; ")}`);
+        return;
+      }
+    } catch (e) { console.error(`[LIVE] ${e}`); }
+  }
   const slots = getGeminiSlots(env);
   const ownKey = env.GEMINI_KEY_LISTEN && env.GEMINI_KEY_LISTEN.length > 5 ? env.GEMINI_KEY_LISTEN : null;
   if (!kv || (!slots.length && !ownKey)) return;
@@ -1386,17 +1402,117 @@ function applyExistSnapshot(text, snap) {
   }
   return out.join("\n");
 }
+
+// ── Live-Datenbank: Sammys Aussagen im Chat ("festivora has 143 exists", "after admin abuse i'm going to the gym") ──
+// werden als zusätzliche DB-Zeilen gespeichert (KV "live_db") und überschreiben gleiche Schlüssel der db.txt.
+const LIVE_KEY = "live_db";
+const LIVE_MAX = 300;
+const LIVE_ABBR = [["mini admin abuse", "maa"], ["admin abuse", "aa"], ["limited stock", "ls"], ["krampus refresh", "kr"]];
+let liveCache = { at: 0, lines: null };
+const liveVal = v => String(v).toUpperCase().replace(/[^A-Z0-9]/g, "");
+function parseCount(num, suf) {
+  let n = String(num).replace(/,/g, "");
+  if ((n.match(/\./g) || []).length > 1) n = n.replace(/\./g, "");            // "1.500.000"
+  let v = Number(n);
+  if (!Number.isFinite(v)) return null;
+  const f = { k: 1e3, m: 1e6, b: 1e9 }[String(suf || "").toLowerCase()];
+  if (f) v *= f;
+  v = Math.round(v);
+  return v >= 0 && v < 1e12 ? v : null;
+}
+const BAD_NAME_WORDS = new Set("i we you he she they it there that this my our your his her their who what which how when where why is are was were has have had and or the a an of to in on at for with not no yes".split(" "));
+function okName(n) {
+  const w = n.split(" ").filter(Boolean);
+  return w.length >= 1 && w.length <= 5 && n.length >= 3 && n.length <= 40 && !w.some(x => BAD_NAME_WORDS.has(x)) && /^[a-z0-9' ]+$/.test(n);
+}
+// Gibt [{ k, v }] zurück (Schlüssel klein, Wert GROSS ohne Leerzeichen) – nur eindeutige Muster, keine KI
+function extractLiveLines(text) {
+  const t = String(text || "").toLowerCase().replace(/[’`]/g, "'").replace(/[!.]+$/g, "").replace(/\s+/g, " ").trim();
+  if (t.length < 8 || t.includes("?")) return [];
+  const out = [];
+  const add = (k, v) => { k = k.replace(/\s+/g, " ").trim(); v = liveVal(v); if (k && v && !out.some(o => o.k === k)) out.push({ k, v }); };
+  let m;
+  // 1) Exists: "festivora has 143 exists", "festivora now has 1.5k exist", "there are 143 festivora exist"
+  let name = null, cnt = null;
+  if ((m = t.match(/^(?:ok |so |btw |guys |yo )?(.+?) (?:now |currently |only )?(?:has|have|got) (?:about |around |only |over )?(\d[\d,.]*) ?(k|m|b)? (?:total )?(?:exists?|existing)\b/))) { name = m[1]; cnt = parseCount(m[2], m[3]); }
+  else if ((m = t.match(/^there (?:are|is) (?:now |currently |only )?(?:about |around )?(\d[\d,.]*) ?(k|m|b)? (.+?) (?:exists?|existing)\b/))) { name = m[3]; cnt = parseCount(m[1], m[2]); }
+  if (name && cnt !== null && okName(name)) {
+    for (const k of [`${name} exist`, `${name} exists`, `${name} total exist`, `${name} total exists`, `${name} exists total`, `how many ${name} exist`]) add(k, String(cnt));
+    return out;
+  }
+  // 2) "after admin abuse i'm going to the gym" / "i'm going to the gym after admin abuse"
+  const GO = "(?:i'?m|im|i am|i will|i'?ll|we'?re|we are|we will|we'?ll|sammy is|i'?m gonna|im gonna|i am gonna|gonna)";
+  const TO = "(?:going to|go to|gonna go to|heading to|head to|going|gonna|be at|be in)";
+  let event = null, place = null;
+  if ((m = t.match(new RegExp(`^(?:after|once) (.{2,40}?)[,;:]? ${GO} ${TO} (?:the )?(.{2,30})$`)))) { event = m[1]; place = m[2]; }
+  else if ((m = t.match(new RegExp(`^${GO} ${TO} (?:the )?(.{2,30}?) after (.{2,40})$`)))) { place = m[1]; event = m[2]; }
+  if (event && place && okName(event.replace(/[^a-z0-9' ]/g, "")) && /^[a-z0-9' ]+$/.test(place)) {
+    const evs = [event];
+    for (const [full, ab] of LIVE_ABBR) if (event.includes(full)) evs.push(event.replace(full, ab));
+    for (const e of evs) for (const k of [`after ${e}`, `where is sammy going after ${e}`, `where will sammy be after ${e}`, `where is sammy after ${e}`, `what is sammy doing after ${e}`, `where are we going after ${e}`, `where does sammy go after ${e}`]) add(k, place);
+    return out;
+  }
+  return out;
+}
+async function getLiveLines(env, fresh) {
+  if (!env || !env.TEMP_MEMORY) return [];
+  if (!fresh && liveCache.lines && Date.now() - liveCache.at < 60000) return liveCache.lines;
+  try {
+    const v = await env.TEMP_MEMORY.get(LIVE_KEY, "json");
+    liveCache = { at: Date.now(), lines: Array.isArray(v) ? v : [] };
+  } catch (e) {
+    console.error(`[LIVE] read error: ${e}`);
+    if (!liveCache.lines) liveCache = { at: Date.now(), lines: [] };
+  }
+  return liveCache.lines;
+}
+async function addLiveLines(env, newLines) {
+  if (!env || !env.TEMP_MEMORY || !newLines.length) return false;
+  const cur = (await getLiveLines(env, true)).slice();
+  let changed = false;
+  for (const nl of newLines) {
+    const at = cur.findIndex(x => x.k === nl.k);
+    if (at !== -1 && cur[at].v === nl.v) continue;           // schon genau so gespeichert → kein Schreibzugriff
+    if (at !== -1) cur.splice(at, 1);
+    cur.push({ k: nl.k, v: nl.v, t: Date.now() });
+    changed = true;
+  }
+  if (!changed) return false;
+  while (cur.length > LIVE_MAX) cur.shift();
+  try {
+    await env.TEMP_MEMORY.put(LIVE_KEY, JSON.stringify(cur));
+    liveCache = { at: Date.now(), lines: cur };
+    return true;
+  } catch (e) { console.error(`[LIVE] write error: ${e}`); return false; }
+}
+function applyLiveLines(text, lines) {
+  const keys = new Set(lines.map(l => l.k.toLowerCase()));
+  const out = [];
+  for (const line of text.split("\n")) {
+    const eq = line.indexOf("=");
+    if (eq !== -1 && keys.has(line.slice(0, eq).trim().toLowerCase())) continue;   // alte Zeile mit gleichem Schlüssel wird ersetzt
+    out.push(line);
+  }
+  for (const l of lines) out.push(`${l.k} = ${l.v}`);
+  return out.join("\n");
+}
 async function loadDBLive(env, ctx) {
   const db = await loadDB(ctx);
-  let snap = null;
+  let snap = null, lines = [];
   try { snap = await getExistSnapshot(env); } catch (e) { console.error(`[SNAP] ${e}`); }
-  if (!snap || !snap.data) return db;
-  if (db._live && db._live.ts === snap.ts) return db._live.db;
+  try { lines = await getLiveLines(env); } catch (e) { console.error(`[LIVE] ${e}`); }
+  const hasSnap = !!(snap && snap.data);
+  if (!hasSnap && !lines.length) return db;
+  const ver = `${hasSnap ? snap.ts : 0}|${lines.length}|${lines.length ? lines[lines.length - 1].t : 0}|${lines.reduce((a, l) => a + l.v.length, 0)}`;
+  if (db._live && db._live.ver === ver) return db._live.db;
   try {
-    const live = buildDB(applyExistSnapshot(db.text, snap));
-    db._live = { ts: snap.ts, db: live };
-    return live;
-  } catch (e) { console.error(`[SNAP] merge failed: ${e}`); return db; }
+    let text = db.text;
+    if (hasSnap) text = applyExistSnapshot(text, snap);
+    if (lines.length) text = applyLiveLines(text, lines);
+    const merged = buildDB(text);
+    db._live = { ver, db: merged };
+    return merged;
+  } catch (e) { console.error(`[LIVE] merge failed: ${e}`); return db; }
 }
 
 // ── Live-Event-Board: der Redeemer schickt das Board (aus dem Spiel gelesen) mit der Frage mit ──
@@ -1453,11 +1569,43 @@ export default {
         },
       });
     }
+    if (request.method === "GET" && new URL(request.url).pathname === "/live") {
+      const lines = await getLiveLines(env, true);
+      const raw = new URL(request.url).searchParams.get("raw");
+      const body = raw ? lines.map(l => `${l.k} = ${l.v}`).join("\n")
+        : lines.length ? lines.map(l => `${l.k} = ${l.v}   (${new Date(l.t).toISOString().slice(0, 16).replace("T", " ")} UTC)`).join("\n") : "(noch nichts gespeichert)";
+      return new Response(body + "\n", { headers: { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
+    }
     if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
 
     let body;
     try { body = await request.json(); }
     catch { return json({ error: "Invalid JSON" }, 400); }
+
+    // Live-Datenbank von Hand ergänzen (Owner-Version des Redeemers): {mode:"live_add", key:<ADMIN_KEY>, line:"frage = ANTWORT"}
+    if (body.mode === "live_add") {
+      if (!env.ADMIN_KEY || body.key !== env.ADMIN_KEY) return json({ error: "forbidden" }, 403);
+      if (!env.TEMP_MEMORY) return json({ error: "no kv" }, 500);
+      const line = String(body.line || "");
+      const eq = line.indexOf("=");
+      if (eq === -1) return json({ error: "format: frage = ANTWORT" }, 400);
+      const k = line.slice(0, eq).toLowerCase().replace(/\s+/g, " ").trim().replace(/\s*\?+$/, "").trim();
+      const v = line.slice(eq + 1).toUpperCase().replace(/\s+/g, "").trim();
+      if (k.length < 2 || k.length > 120 || !v || v.length > 120) return json({ error: "bad length" }, 400);
+      const saved = await addLiveLines(env, [{ k, v }]);
+      return json({ ok: true, saved, key: k, value: v, count: (await getLiveLines(env)).length }, 200);
+    }
+
+    // Live-Datenbank aufräumen: {mode:"live_delete", key:<ADMIN_KEY>, line:"festivora exist"} oder {…, all:true}
+    if (body.mode === "live_delete") {
+      if (!env.ADMIN_KEY || body.key !== env.ADMIN_KEY) return json({ error: "forbidden" }, 403);
+      if (!env.TEMP_MEMORY) return json({ error: "no kv" }, 500);
+      const cur = await getLiveLines(env, true);
+      const kept = body.all ? [] : cur.filter(l => l.k !== String(body.line || "").toLowerCase().trim());
+      await env.TEMP_MEMORY.put(LIVE_KEY, JSON.stringify(kept));
+      liveCache = { at: Date.now(), lines: kept };
+      return json({ ok: true, removed: cur.length - kept.length, left: kept.length }, 200);
+    }
 
     // Exist-Tracker: Lua-Script schickt alle Exist-Zahlen (Trade Plaza), landet in KV
     if (body.mode === "exist_snapshot") {
