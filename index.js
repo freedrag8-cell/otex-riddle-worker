@@ -1250,13 +1250,39 @@ function orderedSlots(slots) {
 }
 
 // Stufen: 1) Ausschnitt der passenden DB-Einträge (wenige Tokens) → reicht das Ergebnis nicht, 2) komplette DB beim nächsten Modell.
+// Gratis-Gemini erlaubt nur 250.000 Eingabe-Tokens pro Minute und Modell: eine komplette 1-MB-Datenbank sprengt das allein.
+// Ist die DB groesser als cap (Zeichen), gehen die zur Frage passendsten Zeilen (+ die obersten/neuesten) in den Prompt.
+function capDbText(db, question, cap) {
+  if (db.text.length <= cap) return db.text;
+  const picked = new Set(), out = [];
+  let size = 0;
+  const add = i => {
+    if (picked.has(i)) return true;
+    const l = db.entries[i].line;
+    if (size + l.length + 1 > cap) return false;
+    picked.add(i); out.push(l); size += l.length + 1;
+    return true;
+  };
+  try {
+    const toks = queryTokens(db, question).toks;
+    for (const x of scoreTokens(db, toks, 4000)) {
+      add(x.i);
+      for (const j of db.byNKey.get(db.entries[x.i].nkey) || []) add(j);
+      if (size >= cap * 0.8) break;
+    }
+  } catch (e) { console.error(`[CAP] ${e}`); }
+  for (let i = 0; i < db.entries.length; i++) if (!add(i)) break;
+  return out.join("\n");
+}
+
 async function askAI(question, env, memoryFacts, memoryValues, ctx) {
   const slots = orderedSlots(getGeminiSlots(env));
   if (!slots.length) throw new Error("No AI provider configured");
-  // Standard: die KI bekommt IMMER die komplette Database. Nur mit Env-Variable AI_SUBSET=1 gibt es zuerst einen kleinen Ausschnitt (spart Tokens).
-  const subsetPrompt = (ctx.retr.useSubset && env.AI_SUBSET === "1") ? buildPrompt(ctx.retr.text, memoryFacts, true) : null;
+  // Standard: zuerst ein kleiner Ausschnitt (spart Tokens, Gratis-Limit!); nur bei Unsicherheit die (gekappte) Datenbank. AI_SUBSET=0 schaltet den Ausschnitt ab.
+  const FULL_CAP = Number(env.FULL_CAP) > 50000 ? Number(env.FULL_CAP) : 300000;
+  const subsetPrompt = (ctx.retr.useSubset && env.AI_SUBSET !== "0") ? buildPrompt(ctx.retr.text, memoryFacts, true) : null;
   let fullPrompt = null;
-  const promptFor = tier => tier === "subset" ? subsetPrompt : (fullPrompt || (fullPrompt = buildPrompt(ctx.db.text, memoryFacts, false)));
+  const promptFor = tier => tier === "subset" ? subsetPrompt : (fullPrompt || (fullPrompt = buildPrompt(capDbText(ctx.db, question, FULL_CAP), memoryFacts, false)));
 
   const queue = slots.slice();
   let tier = subsetPrompt ? "subset" : "full";
@@ -1323,7 +1349,7 @@ async function listenAndStore(env, userId, text) {
   const slots = getGeminiSlots(env);
   const ownKey = env.GEMINI_KEY_LISTEN && env.GEMINI_KEY_LISTEN.length > 5 ? env.GEMINI_KEY_LISTEN : null;
   if (!kv || (!slots.length && !ownKey)) return;
-  if (env.LISTEN_OFF === "1") return;                 // Notausschalter (Variable LISTEN_OFF = 1)
+  if (env.LISTEN_ON !== "1") return;                  // Merkliste per Gemini ist standardmaessig AUS (spart Gratis-Limit); einschalten: Variable LISTEN_ON = 1
   text = String(text).replace(/\s+/g, " ").trim().slice(0, 300);
   if (text.length < 8 || text.includes("?")) return; // Fragen/Riddles nie speichern
   const now = Date.now();
