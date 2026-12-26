@@ -16,7 +16,7 @@ const GITHUB_BRANCH = "main";
 
 // ── Modelle ───────────────────────────────────────────────────
 const GEMINI_MODEL_MAIN   = "gemini-3.5-flash-lite";
-const GEMINI_MODEL_BACKUP = "gemini-3.6-flash";
+const GEMINI_MODEL_BACKUP = "gemini-3.1-flash-lite"; // Gratis-Limit je Modell getrennt (Flash-Lite: ~500 Anfragen/Tag), Flash nur ~20/Tag
 
 // ── Memory TTL ────────────────────────────────────────────────
 const MEMORY_TTL_SECONDS = 60 * 60 * 2;
@@ -120,7 +120,7 @@ function stemTok(w) {
 function tokenize(s) {
   const out = [];
   // "exist count" und "exist" meinen dasselbe (Exist-Zahlen): beides wird zu "exist"
-  for (const raw of normalizeQ(s).replace(/\bexists? counts?\b/g, "exist").replace(/\bexists? (?:from|of|for)\b/g, "exist").split(" ")) {
+  for (const raw of normalizeQ(s).replace(/\bexists? counts?\b/g, "exist").replace(/\bexists? (?:from|of|for)\b/g, "exist").replace(/\bout of\b/g, "from").split(" ")) {
     if (!raw) continue;
     for (const w of (TOKEN_ALIAS[raw] || [raw])) {
       if (STOPWORDS.has(w)) continue;
@@ -864,8 +864,8 @@ function geminiUrl(model, apiKey) {
 }
 
 function thinkingLevelsFor(model) {
-  if (model === GEMINI_MODEL_BACKUP && model !== GEMINI_MODEL_MAIN) return ["minimal", "low"];
-  return [];
+  // Nur normale Flash-Modelle (nicht Flash-Lite) bekommen thinkingLevel; bei 400 faellt der Aufruf automatisch auf "ohne" zurueck
+  return /flash(?!-lite)/.test(String(model)) ? ["minimal", "low"] : [];
 }
 
 function looksLikeStatement(q) {
@@ -1229,11 +1229,17 @@ const GEMINI_KEY_NAMES = ["GEMINI_KEY", "GEMINI_KEY2"];
 const KEY_COOLDOWN_MS = 60 * 1000;
 const keyCooldown = new Map();
 
+function pickModel(v, fallback) {
+  const m = typeof v === "string" ? v.trim() : "";
+  return /^[a-z0-9][a-z0-9.\-]{2,60}$/.test(m) ? m : fallback;
+}
+
 function getGeminiSlots(env) {
   return GEMINI_KEY_NAMES.map((name, i) => ({
     key: env[name],
     label: `GEMINI-${i + 1}`,
-    model: i === 0 ? GEMINI_MODEL_MAIN : GEMINI_MODEL_BACKUP,
+    // Modelle koennen in Cloudflare ohne neuen Code geaendert werden: Variablen GEMINI_MODEL_1 / GEMINI_MODEL_2
+    model: pickModel(i === 0 ? env.GEMINI_MODEL_1 : env.GEMINI_MODEL_2, i === 0 ? GEMINI_MODEL_MAIN : GEMINI_MODEL_BACKUP),
   })).filter(s => s.key && s.key.length > 5);
 }
 
@@ -1255,6 +1261,7 @@ async function askAI(question, env, memoryFacts, memoryValues, ctx) {
   const queue = slots.slice();
   let tier = subsetPrompt ? "subset" : "full";
   let escalated = false, best = null, lastError = null;
+  const allErrors = [];
   const needs = [];
   const escalate = slot => {
     if (tier !== "subset") return;
@@ -1274,12 +1281,17 @@ async function askAI(question, env, memoryFacts, memoryValues, ctx) {
       escalate(slot);
     } catch (e) {
       lastError = e;
+      allErrors.push(String(e.message || e).slice(0, 700));
       if (/HTTP (429|403)/.test(e.message)) keyCooldown.set(slot.label, Date.now() + KEY_COOLDOWN_MS);
       if (e.noAnswer) { needs.push(...(e.needs || [])); escalate(slot); }
     }
   }
   if (best) { best.needs = [...new Set(needs)]; return best; }
-  if (lastError) lastError.needs = [...new Set(needs)];
+  if (lastError) {
+    lastError.needs = [...new Set(needs)];
+    // Alle Fehler zeigen (nicht nur den letzten), damit man sieht, warum z.B. Gemini 1 ausfaellt
+    if (allErrors.length > 1) lastError.message = allErrors.join(" || ");
+  }
   throw lastError || new Error("No AI provider configured");
 }
 
