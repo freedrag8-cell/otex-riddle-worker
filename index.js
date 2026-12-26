@@ -1197,7 +1197,12 @@ async function askGemini(question, prompt, apiKey, label, model, memoryValues, c
     resp = await post(level);
     if (resp.status !== 400) break;
   }
-  if (!resp.ok) throw new Error(`${label}: HTTP ${resp.status}`);
+  if (!resp.ok) {
+    // Komplette Gemini-Fehlermeldung (z.B. welches Limit bei 429: pro Minute oder pro Tag) mitgeben
+    let detail = "";
+    try { detail = (await resp.text()).replace(/\s+/g, " ").slice(0, 500); } catch {}
+    throw new Error(`${label}: HTTP ${resp.status}${detail ? " " + detail : ""}`);
+  }
   const data = await resp.json();
   const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
   const parsed = extractJSON(raw);
