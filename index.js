@@ -70,6 +70,7 @@ const NOTICE_PATTERNS = [
   /^successfully\s+executed\b/i,                                                                                                           // 'Successfully executed "balloon" on …!'
   /^someone\s+is\s+stealing\s+your\b/i,                                                                                                  // "Someone is stealing your Chicleteira Bicicleteira"
   /^the\s+.{1,40}\s+event\s+is\s+here\b/i,                                                                                               // "The Hacker Event is here! You got a free spin!"
+  /\bserver\s+(will\s+)?(restarts?|restarting|shuts?\s*down|shutting\s+down)\b/i,                                                                    // "This server restarts in 60 seconds" (zaehlt runter: 60, 59, 58 …)
   /^see\s+(you|ya)\s+(all|guys|everyone|everybody|tomorrow|later|soon|next|then)\b/i,                                                         // "see you all tomorrow …"
 ];
 let ignoreCache = { at: 0, rules: [] };
@@ -91,10 +92,25 @@ async function loadIgnoreRules(ctx) {
   await refresh();
   return ignoreCache.rules;
 }
+// Breitere System-Phrasen (Ansagen des Spiels / von Sammy, keine Fragen). Gelten nicht, wenn der Satz wie eine Frage anfaengt.
+const QUESTION_START = /^(what|whats|which|who|whom|whose|when|where|why|how|name|tell|give|is|are|does|do|did|can|could|will|would|should)\b/i;
+const SYSTEM_PATTERNS = [
+  /\b(activated|deactivated)\b/i,                                                                   // "Bubblegum Machine activated!", "2x Luck has been activated"
+  /\b(locked|unlocked)\s+(your|his|her|the)\s+base\b/i,                                            // "You locked your base for 240 seconds!"
+  /\bsammy\s+(spawned|spawns|summoned)\s+(his|her|the|a|an)\b/i,                                    // "Sammy spawned his base"
+  /\b(in|for)\s+\d+\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hrs?|hours?)\b/i,                  // "RELEASES IN 30 SECONDS", "for 240 seconds", "leaving in 10 seconds"
+  /\b(has|have)\s+(appeared|arrived|spawned|started|ended|begun|left|returned)\b/i,                   // "The Backrooms have appeared in the cave!"
+  /^move\s+(closer|away|back)\b/i,                                                                    // "Move closer to the ice fishing hole!"
+  /\b(fuse|machine|event|conveyor|shop|cave|map|update)\s+is\s+(on|off|here|open|closed|active|now|live)\b/i, // "AUTO SKIP FUSE IS ON", "the new secret fuse is here"
+  /\bis\s+on\s+(too|now|again)\b/i,                                                                  // "ice fishing is on too btw"
+  /\b(restocked|restocking)\b/i,
+];
+
 async function isGameNotice(text, ctx) {
   const t = String(text || "").trim();
   if (!t || t.includes("?")) return false;
   if (NOTICE_PATTERNS.some(re => re.test(t))) return true;
+  if (t.length <= 110 && !QUESTION_START.test(t) && SYSTEM_PATTERNS.some(re => re.test(t))) return true;
   const rules = await loadIgnoreRules(ctx);
   return rules.some(re => re.test(t));
 }
