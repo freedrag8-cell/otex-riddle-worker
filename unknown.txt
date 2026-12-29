@@ -16,3 +16,4 @@
 2026-12-29 | Sammy just leaked La Yummy Combinasion's Exist Count! || missing: total exists of la yummy combinasion | nearest: la yummy combinasion = LAYUMMYCOMBINASION ; sammy = SAMMY
 2026-12-29 | Sammy just leaked Puffin Muffin's Exist Count! || missing: exist count of puffin muffin | nearest: puffin muffin rarity = BRAINROTGOD ; what rarity is puffin muffin = BRAINROTGOD
 2026-12-29 | In this town everyone begs for codes || nearest: gingerbread town day = 20 ; gingerbread town date = DECEMBER2025
+2026-12-29 | since i didnt have tacos today :/ || nearest: taco = TACO ; today brainrot = HYDRASERPENT
