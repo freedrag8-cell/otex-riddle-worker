@@ -1,3 +1,9 @@
+the coulor of the secret rarity = BLACKANDWHITE
+the coulor of the mythic rarity = RED
+the coulor of the brainrot good rarity = RAINBOW
+the coulor of the og rarity = YELLOWBLACK
+the next holiday coming up = NEWYEARSDAY
+the next holiday coming up = NEWYEARS
 FESTIVORA EXISTS = 143
 JOLLY NARWHAL EXISTS = 290
 SANTATRON STOCK = 2500
