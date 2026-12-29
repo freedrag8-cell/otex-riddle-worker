@@ -8,3 +8,4 @@
 2026-12-29 | christmas events will leave the game on dec 31st || missing: when christmas events leave the game; confirm if christmas events leave on dec 31st | nearest: game = STEALABRAINROT ; what is the new christmas event = NORTHPOLE
 2026-12-29 | we alrdy did that chat || missing: context for what was already done; what did we already do | nearest: what year are we on = 2026 ; which year are we in = 2026
 2026-12-29 | which mutation do yall want || nearest: what do zombies want = BRAINS
+2026-12-29 | what did i say i will do in 2027? one word || parts=2 | missing: what i will do in 2027 | nearest: what does a cat say = MEOW ; what does a snake say = HISS
