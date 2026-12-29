@@ -7,3 +7,4 @@
 2026-12-29 | this brainrot is a reskin of bearito cabinito || nearest: bearito cabinito exist = 4298 ; bearito cabinito rarity = SECRET
 2026-12-29 | christmas events will leave the game on dec 31st || missing: when christmas events leave the game; confirm if christmas events leave on dec 31st | nearest: game = STEALABRAINROT ; what is the new christmas event = NORTHPOLE
 2026-12-29 | we alrdy did that chat || missing: context for what was already done; what did we already do | nearest: what year are we on = 2026 ; which year are we in = 2026
+2026-12-29 | which mutation do yall want || nearest: what do zombies want = BRAINS
