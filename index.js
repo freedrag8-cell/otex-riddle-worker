@@ -1347,6 +1347,53 @@ function analyzeUnknown(retr, needs) {
   return bits.join(" | ");
 }
 
+// ── Live-Datenbank per KI: Sammys Ansagen -> feste DB-Zeilen "frage = ANTWORT" (KV "live_db") ──
+const LIVE_AI_PROMPT = `You read ONE chat announcement written by Sammy, the owner of the Roblox game "Steal a Brainrot".
+Turn explicit, lasting facts in it into riddle database lines. Riddles later ask things like "where is sammy going after admin abuse", "what will be added in the next update", "how many X exist", "what does the Y machine do".
+Output ONLY JSON: {"lines":[{"q":"...","a":"..."}]}
+Rules:
+- q = a short lowercase English question as a riddle would ask it, without a question mark. Give 1-3 different phrasings per fact.
+- a = the short answer taken from the message (a name, place, number or short phrase, max 4 words). Never invent anything.
+- Only explicit facts. Ignore greetings, thanks, opinions, jokes, guesses, countdowns, "X has been activated" notices, questions and riddles.
+- If there is nothing worth storing return {"lines":[]}.
+Examples:
+"after admin abuse im going to the gym" -> {"lines":[{"q":"where is sammy going after admin abuse","a":"GYM"},{"q":"after admin abuse","a":"GYM"}]}
+"next update will add the dragon egg" -> {"lines":[{"q":"what will be added in the next update","a":"DRAGON EGG"},{"q":"what is coming in the next update","a":"DRAGON EGG"}]}
+"the candy cane shop closes after christmas" -> {"lines":[{"q":"when does the candy cane shop close","a":"AFTER CHRISTMAS"}]}
+"good morning guys" -> {"lines":[]}`;
+const LIVE_AI_MAXLINES = 6;
+// Prueft die KI-Zeilen streng: nur kurze, saubere Frage/Antwort-Paare
+function cleanLiveAI(parsed) {
+  const arr = Array.isArray(parsed?.lines) ? parsed.lines : [];
+  const out = [];
+  for (const it of arr) {
+    if (!it || typeof it.q !== "string" || typeof it.a !== "string") continue;
+    const k = it.q.toLowerCase().replace(/[’`]/g, "'").replace(/\s*\?+$/, "").replace(/\s+/g, " ").trim();
+    const v = liveVal(it.a);
+    if (k.length < 6 || k.length > 120 || !/^[a-z0-9' ,.&-]+$/.test(k) || k.includes("=")) continue;
+    if (v.length < 2 || v.length > 60 || ["YES", "NO", "NONE", "NULL", "UNKNOWN"].includes(v)) continue;
+    if (!out.some(o => o.k === k)) out.push({ k, v, ai: 1 });
+    if (out.length >= LIVE_AI_MAXLINES) break;
+  }
+  return out;
+}
+async function detectLiveLines(text, apiKey, label, model) {
+  const resp = await fetch(geminiUrl(model || GEMINI_MODEL_MAIN, apiKey), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      system_instruction: { parts: [{ text: LIVE_AI_PROMPT }] },
+      contents: [{ role: "user", parts: [{ text }] }],
+      generationConfig: { temperature: 0, maxOutputTokens: 400, responseMimeType: "application/json" },
+    }),
+  });
+  if (!resp.ok) throw new Error(`[LIVE-AI][${label}] HTTP ${resp.status}`);
+  const data = await resp.json();
+  const raw = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("");
+  console.log(`[LIVE-AI][${label}] "${text.slice(0, 80)}" -> ${String(raw).slice(0, 200)}`);
+  return cleanLiveAI(extractJSON(raw));
+}
+
 // ── Listener: eigene KI-Abfrage nur zum Speichern ────────────
 let lastListenAt = 0;
 const seenListen = new Map();
@@ -1365,19 +1412,44 @@ async function listenAndStore(env, userId, text) {
   }
   const slots = getGeminiSlots(env);
   const ownKey = env.GEMINI_KEY_LISTEN && env.GEMINI_KEY_LISTEN.length > 5 ? env.GEMINI_KEY_LISTEN : null;
-  if (!kv || (!slots.length && !ownKey)) return;
-  if (env.LISTEN_ON !== "1") return;                  // Merkliste per Gemini ist standardmaessig AUS (spart Gratis-Limit); einschalten: Variable LISTEN_ON = 1
+  const liveAi = env.LIVE_AI_OFF !== "1" && (!!ownKey || env.LISTEN_ON === "1");   // KI-Live-Datenbank: laeuft mit eigenem Listen-Key (schont die Riddle-Keys) oder mit LISTEN_ON = 1
+  const memAi = env.LISTEN_ON === "1";                                              // Merkliste (2 h, pro Nutzer) per Gemini ist standardmaessig AUS (spart Gratis-Limit)
+  if (!kv || (!slots.length && !ownKey) || (!liveAi && !memAi)) return;
   text = String(text).replace(/\s+/g, " ").trim().slice(0, 300);
   if (text.length < 8 || text.includes("?")) return; // Fragen/Riddles nie speichern
+  if (await isGameNotice(text)) return;               // Spiel-/System-Ansagen enthalten keine Fakten fuer die DB
   const now = Date.now();
   if (now - lastListenAt < 8000) return; // Drosselung: hoechstens eine Auswertung alle 8 s (schont Gemini-Limit und KV)
   lastListenAt = now;
 
   // Dieselbe Nachricht nicht doppelt auswerten (60 s) - im Arbeitsspeicher, nicht in KV
   const seenKey = `${userId}:${text.toLowerCase().slice(0, 80)}`;
+  const seenAny = `*:${text.toLowerCase().slice(0, 80)}`;      // alle Kaeufer schicken dieselbe Ansage: nur einmal auswerten
   for (const [k, t] of seenListen) if (now - t > 60000) seenListen.delete(k);
-  if (seenListen.has(seenKey)) return;
+  if (seenListen.has(seenKey) || seenListen.has(seenAny)) return;
   seenListen.set(seenKey, now);
+  seenListen.set(seenAny, now);
+
+  // 1) KI erkennt feste Fakten -> Live-Datenbank (KV, bleibt gespeichert, Owner kann sie in der GUI loeschen)
+  if (liveAi) {
+    const liveOrder = ownKey ? [{ key: ownKey, label: "GEMINI-LISTEN", model: GEMINI_MODEL_MAIN }] : orderedSlots(slots).slice().reverse();
+    for (const slot of liveOrder) {
+      if (slot.label === "GEMINI-LISTEN" && (keyCooldown.get(slot.label) || 0) > Date.now()) continue;
+      try {
+        const lines = await detectLiveLines(text, slot.key, slot.label, slot.model);
+        if (lines.length) {
+          const saved = await addLiveLines(env, lines);
+          console.log(`[LIVE-AI] ${saved ? "stored" : "unchanged"}: ${lines.slice(0, 3).map(l => `${l.k} = ${l.v}`).join(" ; ")}`);
+          return;
+        }
+        break;   // KI hat geantwortet, aber nichts Speicherbares gefunden
+      } catch (e) {
+        console.error(`[LIVE-AI] ${e}`);
+        if (/HTTP (429|403)/.test(String(e.message || e))) keyCooldown.set(slot.label, Date.now() + KEY_COOLDOWN_MS);
+      }
+    }
+  }
+  if (!memAi) return;
 
   // Backup-Modell/-Key zuerst, damit das Haupt-Modell für Riddles frei bleibt
   const order = (slots.length ? orderedSlots(slots).slice().reverse() : []);
@@ -1533,8 +1605,9 @@ async function addLiveLines(env, newLines) {
   for (const nl of newLines) {
     const at = cur.findIndex(x => x.k === nl.k);
     if (at !== -1 && cur[at].v === nl.v) continue;           // schon genau so gespeichert → kein Schreibzugriff
+    if (at !== -1 && nl.ai && !cur[at].ai) continue;         // KI-Zeile ueberschreibt nie eine von Hand/per Muster gespeicherte Zeile
     if (at !== -1) cur.splice(at, 1);
-    cur.push({ k: nl.k, v: nl.v, t: Date.now() });
+    cur.push(nl.ai ? { k: nl.k, v: nl.v, t: Date.now(), ai: 1 } : { k: nl.k, v: nl.v, t: Date.now() });
     changed = true;
   }
   if (!changed) return false;
@@ -1546,14 +1619,18 @@ async function addLiveLines(env, newLines) {
   } catch (e) { console.error(`[LIVE] write error: ${e}`); return false; }
 }
 function applyLiveLines(text, lines) {
-  const keys = new Set(lines.map(l => l.k.toLowerCase()));
+  const have = new Set();
+  for (const line of text.split("\n")) { const eq = line.indexOf("="); if (eq !== -1) have.add(line.slice(0, eq).trim().toLowerCase()); }
+  // KI-Zeilen (ai) fuellen nur Luecken: sie ersetzen nie eine vorhandene Zeile der db.txt
+  const use = lines.filter(l => !l.ai || !have.has(l.k.toLowerCase()));
+  const keys = new Set(use.map(l => l.k.toLowerCase()));
   const out = [];
   for (const line of text.split("\n")) {
     const eq = line.indexOf("=");
     if (eq !== -1 && keys.has(line.slice(0, eq).trim().toLowerCase())) continue;   // alte Zeile mit gleichem Schlüssel wird ersetzt
     out.push(line);
   }
-  for (const l of lines) out.push(`${l.k} = ${l.v}`);
+  for (const l of use) out.push(`${l.k} = ${l.v}`);
   return out.join("\n");
 }
 async function loadDBLive(env, ctx) {
@@ -1662,10 +1739,11 @@ export default {
       });
     }
     if (request.method === "GET" && new URL(request.url).pathname === "/live") {
+      if (!env.TEMP_MEMORY) return new Response("KV NICHT VERBUNDEN: In Cloudflare beim Worker unter Settings > Bindings ein KV-Namespace mit dem Variablennamen TEMP_MEMORY hinzufuegen.\n", { status: 500, headers: { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
       const lines = await getLiveLines(env, true);
       const raw = new URL(request.url).searchParams.get("raw");
       const body = raw ? lines.map(l => `${l.k} = ${l.v}`).join("\n")
-        : lines.length ? lines.map(l => `${l.k} = ${l.v}   (${new Date(l.t).toISOString().slice(0, 16).replace("T", " ")} UTC)`).join("\n") : "(noch nichts gespeichert)";
+        : lines.length ? lines.map(l => `${l.k} = ${l.v}   (${new Date(l.t).toISOString().slice(0, 16).replace("T", " ")} UTC${l.ai ? ", KI" : ""})`).join("\n") : "(noch nichts gespeichert)";
       return new Response(body + "\n", { headers: { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
     }
     if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
