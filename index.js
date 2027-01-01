@@ -19,7 +19,7 @@ const GEMINI_MODEL_MAIN   = "gemini-3.5-flash-lite";
 const GEMINI_MODEL_BACKUP = "gemini-3.1-flash-lite"; // Gratis-Limit je Modell getrennt (Flash-Lite: ~500 Anfragen/Tag), Flash nur ~20/Tag
 
 // ── Memory TTL ────────────────────────────────────────────────
-const MEMORY_TTL_SECONDS = 60 * 60 * 2;
+const MEMORY_TTL_SECONDS = 60 * 60 * 24 * 30;   // 30 Tage
 const MEMORY_TTL_MS      = MEMORY_TTL_SECONDS * 1000;
 
 // ── DB Cache ──────────────────────────────────────────────────
@@ -482,6 +482,32 @@ function unscramble(db, q, bare) {
     for (let i = 0; i + n <= words.length; i++) { const r = tryWin(i, n); if (r) return r; }
   }
   return null;
+}
+
+// "unscramble xyz and tell me its price": entwirrten Namen einsetzen und Rest der Frage normal beantworten
+const SCRAMBLE_FILLER = new Set(["and", "then", "also", "tell", "me", "please", "give", "its", "it", "his", "her", "their", "that", "this", "now", "so", "after", "that"]);
+function scrambleRewrite(db, q) {
+  if (!SCRAMBLE_RE.test(q)) return null;
+  const words = q.toLowerCase().replace(SCRAMBLE_RE, " ").split(/[^a-z0-9]+/).filter(Boolean);
+  if (!words.length) return null;
+  const idx = anaIndex(db);
+  let win = null;
+  outer: for (let n = Math.min(4, words.length); n >= 1; n--) {
+    for (let i = 0; i + n <= words.length; i++) {
+      const c = words.slice(i, i + n).join("");
+      if (c.length < 4) continue;
+      const hit = idx.get(anaKey(c));
+      if (!hit || hit.has(c)) continue;
+      win = { i, n, name: [...hit.values()][0] };
+      break outer;
+    }
+  }
+  if (!win) return null;
+  const rest = [...words.slice(0, win.i), ...words.slice(win.i + win.n)].filter(w => !SCRAMBLE_FILLER.has(w));
+  const meaningful = rest.filter(w => w.length >= 3 && !["the", "name", "word", "what", "which", "who", "brainrot", "letters", "scramble"].includes(w));
+  if (!meaningful.length) return null;                       // nur "unscramble X": normale Loesung
+  const name = win.name.toLowerCase();
+  return [...rest.slice(0, win.i), name, ...rest.slice(win.i)].join(" ");
 }
 
 const REVERSE_RE = /\b(backwards?|reversed?|in reverse|reverse order|back to front|from right to left|mirrored)\b/i;
@@ -975,7 +1001,7 @@ function buildMemoryIndex(memories) {
 
 // ── System Prompt ─────────────────────────────────────────────
 // kbLabel: "KNOWLEDGE BASE" (volle DB) oder Ausschnitt der passendsten Einträge
-function buildPrompt(dbText, memoryFacts, subset) {
+function buildPrompt(dbText, memoryFacts, subset, avoid) {
   return `You are a lookup and reasoning tool for the Roblox game "Steal a Brainrot" (riddles by Sammy).
 Use ONLY the knowledge base (KB) below. Never guess or invent answers: every answer must be a value stored in the KB.
 The question may contain several sub-questions chained together. Output exactly one slot per sub-question, in the same order.
@@ -992,7 +1018,7 @@ Fields:
 - Extra options ONLY if they come from the KB and could plausibly fit (e.g. real name vs. username). Max 3 per slot. If only one answer makes sense, give one option.
 - "live": true ONLY if the answer comes from the LIVE DATABASE. A live slot has exactly ONE option with p 100.
 - If a sub-question cannot be answered from the KB: {"live":false,"options":[{"a":"UNKNOWN","p":0}],"need":"max 8 words: which fact is missing"}
-Keep numbers and money amounts exactly as written in the KB (e.g. 240M), do not convert them yourself.
+Keep numbers and money amounts exactly as written in the KB (e.g. 240M), do not convert them yourself.${avoid && avoid.length ? `\nThese answers were already tried in the game and are WRONG. Never output them as an option, think again and look for a different reading of the riddle: ${avoid.join(", ")}` : ""}
 Output ONLY valid JSON, for example:
 {"slots":[{"live":true,"options":[{"a":"BRAZIL","p":100}]},{"live":false,"options":[{"a":"SAMMY","k":"who made the game","p":80},{"a":"SPYDERSAMMY","k":"youtube name of the owner","p":30}]},{"live":false,"options":[{"a":"UNKNOWN","p":0}],"need":"release date of that brainrot"}]}
 ${subset ? "KNOWLEDGE BASE (the entries most relevant to this question):" : "MAIN DATABASE:"}
@@ -1445,9 +1471,9 @@ async function askAI(question, env, memoryFacts, memoryValues, ctx) {
   if (!slots.length) throw new Error("No AI provider configured");
   // Standard: zuerst ein kleiner Ausschnitt (spart Tokens, Gratis-Limit!); nur bei Unsicherheit die (gekappte) Datenbank. AI_SUBSET=0 schaltet den Ausschnitt ab.
   const FULL_CAP = Number(env.FULL_CAP) > 50000 ? Number(env.FULL_CAP) : 300000;
-  const subsetPrompt = (ctx.retr.useSubset && env.AI_SUBSET !== "0") ? buildPrompt(ctx.retr.text, memoryFacts, true) : null;
+  const subsetPrompt = (ctx.retr.useSubset && env.AI_SUBSET !== "0") ? buildPrompt(ctx.retr.text, memoryFacts, true, ctx.avoid) : null;
   let fullPrompt = null;
-  const promptFor = tier => tier === "subset" ? subsetPrompt : (fullPrompt || (fullPrompt = buildPrompt(capDbText(ctx.db, question, FULL_CAP), memoryFacts, false)));
+  const promptFor = tier => tier === "subset" ? subsetPrompt : (fullPrompt || (fullPrompt = buildPrompt(capDbText(ctx.db, question, FULL_CAP), memoryFacts, false, ctx.avoid)));
 
   const queue = slots.slice();
   let tier = subsetPrompt ? "subset" : "full";
@@ -1686,7 +1712,7 @@ function applyExistSnapshot(text, snap) {
 // ── Live-Datenbank: Sammys Aussagen im Chat ("festivora has 143 exists", "after admin abuse i'm going to the gym") ──
 // werden als zusätzliche DB-Zeilen gespeichert (KV "live_db") und überschreiben gleiche Schlüssel der db.txt.
 const LIVE_KEY = "live_db";
-const LIVE_MAX = 300;
+const LIVE_MAX = 600;
 const LIVE_ABBR = [["mini admin abuse", "maa"], ["admin abuse", "aa"], ["limited stock", "ls"], ["krampus refresh", "kr"]];
 let liveCache = { at: 0, lines: null };
 const liveVal = v => String(v).toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -1914,6 +1940,25 @@ export default {
       return json({ ok: true, saved, key: k, value: v, count: (await getLiveLines(env)).length }, 200);
     }
 
+    // Scanner (Owner): viele Zeilen auf einmal: {mode:"live_add_many", key:<ADMIN_KEY>, lines:["frage = ANTWORT", ...]}
+    if (body.mode === "live_add_many") {
+      if (!env.ADMIN_KEY || body.key !== env.ADMIN_KEY) return json({ error: "forbidden" }, 403);
+      if (!env.TEMP_MEMORY) return json({ error: "no kv" }, 500);
+      const raw = Array.isArray(body.lines) ? body.lines.slice(0, 150) : [];
+      const parsed = [];
+      for (const l of raw) {
+        const line = String(l || "");
+        const eq = line.indexOf("=");
+        if (eq === -1) continue;
+        const k = line.slice(0, eq).toLowerCase().replace(/\s+/g, " ").trim().replace(/\s*\?+$/, "").trim();
+        const v = line.slice(eq + 1).toUpperCase().replace(/\s+/g, "").trim();
+        if (k.length < 2 || k.length > 120 || !v || v.length > 120) continue;
+        parsed.push({ k, v });
+      }
+      const changed = await addLiveLines(env, parsed);
+      return json({ ok: true, sent: raw.length, valid: parsed.length, changed, count: (await getLiveLines(env)).length }, 200);
+    }
+
     // Live-Datenbank aufräumen: {mode:"live_delete", key:<ADMIN_KEY>, line:"festivora exist"} oder {…, all:true}
     if (body.mode === "live_delete") {
       if (!env.ADMIN_KEY || body.key !== env.ADMIN_KEY) return json({ error: "forbidden" }, 403);
@@ -2031,6 +2076,10 @@ export default {
       if (tr) question = tr;
     }
 
+    const rejectedRaw = Array.isArray(body.rejected) ? body.rejected.slice(0, 12) : [];
+    const rej = new Set(rejectedRaw.map(x => String(x).toUpperCase().replace(/[^A-Z0-9]/g, "")).filter(Boolean));
+    const notRej = base => !rej.size || expandAnswers([base], suffix).some(x => !rej.has(String(x).toUpperCase().replace(/[^A-Z0-9]/g, "")));
+
     const memories = await getAllMemories(kv, userId);
     const memoryFacts = buildMemoryFacts(memories);
 
@@ -2046,6 +2095,7 @@ export default {
     try {
       db = await loadDBLive(env, ctx);
       const memIdx = buildMemoryIndex(memories);
+      { const rw = scrambleRewrite(db, question); if (rw) question = rw; }
       let direct = withAlts(db, question, await resolvePart(db, question, memIdx));
       // Steht die ganze Frage nicht exakt in der DB, aber sie hat mehrere Teilfragen (; | ? usw.), gewinnt die Zerlegung vor dem unscharfen Gesamt-Treffer
       if ((!direct || direct.via !== "database") && splitParts(question).length > 1) direct = (await resolveParts(db, question, memIdx)) || direct;
@@ -2055,7 +2105,10 @@ export default {
         const alt = question.replace(/\b(new|newest|newer|latest|current|currently)\b\s*/gi, "").replace(/\s+/g, " ").trim();
         if (alt && alt !== question) direct = withAlts(db, alt, await resolvePart(db, alt, memIdx)) || await resolveParts(db, alt, memIdx);
       }
-      if (direct) return replyAnswers(direct.answers, suffix, direct.via, direct.conf);
+      if (direct) {
+        const fresh = direct.answers.filter(notRej);
+        if (fresh.length) return replyAnswers(fresh, suffix, direct.via, direct.conf);
+      }
     } catch (e) {
       console.error(`[OTEX] direct lookup error: ${e}`);
     }
@@ -2065,7 +2118,11 @@ export default {
 
     try {
       if (!db) db = await loadDBLive(env, ctx);
-      const result = await askAI(question, env, memoryFacts, memories.map(m => m.value), { db, retr, support: retr.support, rejected: [] });
+      const result = await askAI(question, env, memoryFacts, memories.map(m => m.value), { db, retr, support: retr.support, rejected: [], avoid: [...rej] });
+      if (rej.size) {
+        result.answers = result.answers.filter(a => !rej.has(String(a).toUpperCase().replace(/[^A-Z0-9]/g, "")));
+        if (!result.answers.length) throw new Error("only already rejected answers");
+      }
       // Teilweise gelöst: Rest zur Analyse loggen
       if (result.unknown && env.GITHUB_TOKEN) ctx.waitUntil(logUnknown(question, env.GITHUB_TOKEN, analyzeUnknown(retr, result.needs)));
       return replyAnswers(result.answers, suffix, result.provider, result.confidence);
