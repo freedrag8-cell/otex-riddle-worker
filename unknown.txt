@@ -36,3 +36,4 @@
 2027-01-01 | My favourite tacos and what is the name of the spin wheel || parts=2 | missing: name of the spin wheel | nearest: my name = SAMMY ; what is my name = SAMMY
 2027-01-01 | What is the name of the wheel || missing: name of the wheel | nearest: name = SAMMY ; second name = BRAKTA
 2027-01-01 | Who is from the top earners leaderboard the place 84 || missing: who is place 84 on top earners leaderboard | nearest: top leaderboard player = COOLSABDAD ; top mutation = CRYSTAL
+2027-01-01 | What is the name of the guy that has the most steals || missing: name of the player with most steals; no info on most steals | nearest: name = SAMMY ; what is the new name of steal a brainrot = STEALABRAINROT2
