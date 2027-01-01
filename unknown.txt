@@ -34,3 +34,4 @@
 2027-01-01 | Brd || missing: what is Brd | nearest: none
 2027-01-01 | My name my real name and reskin of renito cabinito || missing: reskin of renito cabinito | nearest: my real name = SAMBRATKA ; what is my real name = SAMBRATKA
 2027-01-01 | My favourite tacos and what is the name of the spin wheel || parts=2 | missing: name of the spin wheel | nearest: my name = SAMMY ; what is my name = SAMMY
+2027-01-01 | What is the name of the wheel || missing: name of the wheel | nearest: name = SAMMY ; second name = BRAKTA
