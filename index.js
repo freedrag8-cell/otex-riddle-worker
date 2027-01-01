@@ -39,6 +39,28 @@ async function refreshDB() {
 let dbRefreshing = null;
 // Ist die DB nur etwas älter als der Cache, wird sofort die vorhandene Kopie benutzt und im Hintergrund neu geladen (ctx.waitUntil),
 // damit keine Anfrage auf das Neuladen warten muss. Ohne Cache (Kaltstart) wird normal gewartet.
+// Nur den DB-TEXT cachen (ein String, kaum Speicher). Der Such-Index (buildDB, ~80 MB) wird NUR einmal gebaut - inklusive Live-Zeilen -
+// und ersetzt den alten. So liegen nie zwei Datenbanken gleichzeitig im Speicher (sonst Cloudflare-Fehler 1102 "Worker exceeded resource limits").
+let baseTextCache = null, baseTextRefreshing = null, baseTextVer = 0, effCache = null;
+async function refreshBaseText() {
+  const resp = await fetch(DATABASE_URL);
+  if (!resp.ok) throw new Error(`DB fetch failed: ${resp.status}`);
+  const text = await resp.text();
+  if (baseTextCache && baseTextCache.text === text) { baseTextCache.loadedAt = Date.now(); return; }
+  baseTextCache = { text, ver: ++baseTextVer, loadedAt: Date.now() };
+}
+async function loadBaseText(ctx) {
+  if (baseTextCache && Date.now() - baseTextCache.loadedAt < DB_CACHE_MS) return baseTextCache;
+  if (baseTextCache) {
+    if (!baseTextRefreshing) baseTextRefreshing = refreshBaseText().catch(e => console.error(`[DB] refresh failed: ${e}`)).finally(() => { baseTextRefreshing = null; });
+    if (ctx && typeof ctx.waitUntil === "function") { ctx.waitUntil(baseTextRefreshing); return baseTextCache; }
+    await baseTextRefreshing;
+    return baseTextCache;
+  }
+  if (!baseTextRefreshing) baseTextRefreshing = refreshBaseText().finally(() => { baseTextRefreshing = null; });
+  await baseTextRefreshing;
+  return baseTextCache;
+}
 async function loadDB(ctx) {
   if (dbCache && Date.now() - dbCache.loadedAt < DB_CACHE_MS) return dbCache;
   if (dbCache) {
@@ -409,6 +431,125 @@ function existExtra(db, text) {
   return null;
 }
 
+
+// ── Rätsel-Helfer: Emoji-Zahlen, Namen entwirren, rückwärts, Fremdsprache ─────────────
+function normalizeEmoji(q) {
+  return String(q)
+    .replace(/([0-9])\uFE0F?\u20E3/g, "$1")
+    .replace(/\u{1F51F}/gu, "10")
+    .replace(/[\u2460-\u2468]/g, c => String(c.charCodeAt(0) - 0x245F))
+    .replace(/\u2469/g, "10")
+    .replace(/[\uFF10-\uFF19]/g, c => String(c.charCodeAt(0) - 0xFF10))
+    .replace(/\s+/g, " ").trim();
+}
+
+const anaKey = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, "").split("").sort().join("");
+const plainKey = s => String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
+function anaIndex(db) {
+  if (db.ana) return db.ana;
+  const m = new Map();
+  const add = ans => {
+    const c = plainKey(ans);
+    if (c.length < 4 || c.length > 40) return;
+    const k = anaKey(c);
+    let a = m.get(k);
+    if (!a) m.set(k, a = new Map());
+    a.set(c, ans);
+  };
+  for (const n of existTable(db).names.keys()) add(ansName(n));
+  for (const v of db.valueSet.values()) if (v.length <= 40) add(v);
+  return (db.ana = m);
+}
+
+const SCRAMBLE_RE = /\b(unscramble[ds]?|scrambled|jumbled|rearrange[ds]?|re-arrange[ds]?|anagram|mixed up|shuffled|unjumble[ds]?)\b/i;
+function unscramble(db, q, bare) {
+  const words = q.toLowerCase().replace(SCRAMBLE_RE, " ").split(/[^a-z0-9]+/).filter(Boolean);
+  if (!words.length) return null;
+  const idx = anaIndex(db);
+  const tryWin = (i, n) => {
+    const c = words.slice(i, i + n).join("");
+    if (c.length < 4) return null;
+    const hit = idx.get(anaKey(c));
+    if (!hit || hit.has(c)) return null;               // nicht durcheinander = kein Rätsel dieser Art
+    return [...hit.values()];
+  };
+  if (bare) {
+    if (words.length > 4) return null;
+    const r = tryWin(0, words.length);
+    return r && plainKey(words.join("")).length >= 6 ? r : null;
+  }
+  for (let n = Math.min(4, words.length); n >= 1; n--) {
+    for (let i = 0; i + n <= words.length; i++) { const r = tryWin(i, n); if (r) return r; }
+  }
+  return null;
+}
+
+const REVERSE_RE = /\b(backwards?|reversed?|in reverse|reverse order|back to front|from right to left|mirrored)\b/i;
+const revText = s => String(s).toUpperCase().replace(/[^A-Z0-9]/g, "").split("").reverse().join("");
+async function reverseSolve(db, q, memIdx) {
+  if (!REVERSE_RE.test(q)) return null;
+  const quoted = q.match(/["“”'‘’]([^"“”'‘’]{2,40})["“”'‘’]/);
+  if (quoted && revText(quoted[1])) return { answers: [revText(quoted[1])], via: "reverse", conf: 90 };
+  let rest = q.replace(REVERSE_RE, " ").replace(/[?!.]+/g, " ").replace(/\s+/g, " ").trim();
+  const variants = [rest, rest.replace(/^(please\s+)?(spell|say|write|type|read|tell me|give me)\s+/i, "").replace(/\s+(please|answer|the answer)$/i, "").trim()];
+  for (const v of variants) {
+    if (!v) continue;
+    const r = await resolvePart(db, v, memIdx, true) || await resolvePart(db, v, memIdx);
+    if (r && r.answers && r.answers.length) {
+      const out = r.answers.map(revText).filter(Boolean);
+      if (out.length) return { answers: out, via: "reverse", conf: Math.min(90, r.conf || 90) };
+    }
+  }
+  const w = variants[1].replace(/^(the\s+)?(word|name|text|letters?)\s+/i, "").trim();
+  if (/^[a-z0-9]{3,40}$/i.test(w)) return { answers: [revText(w)], via: "reverse", conf: 85 };
+  return null;
+}
+// Frage selbst rückwärts geschrieben ("?sdrawkcab ...") oder Wortreihenfolge gedreht
+async function reversedQuestion(db, q, memIdx) {
+  const cands = [q.split("").reverse().join(""), q.split(/\s+/).reverse().join(" ")];
+  for (const c of cands) {
+    if (c === q) continue;
+    const r = await resolvePart(db, c, memIdx, true);
+    if (r && /^database/.test(r.via) && (r.conf || 0) >= 92) return { answers: r.answers, via: "reversed-question", conf: 85 };
+  }
+  return null;
+}
+
+const FOREIGN_WORDS = new Set(("cual cuál cuales cuáles cuanto cuánto cuantos cuántos cuanta cuántas cuantas quien quién quienes quiénes que qué donde dónde cuando cuándo " +
+  "como cómo es son el la los las una del tiene tienen cuesta cuestan precio nombre dueño juego más menos ganancia ingreso ingresos rareza dime dinos hay existen existe " +
+  "quanto quantos quantas qual quais quem onde quando é são têm tem custa custam preço nome dono jogo mais menos ganho renda raridade diga existem").split(" "));
+function looksForeign(q) {
+  const toks = q.toLowerCase().replace(/[^\p{L}\s]/gu, " ").split(/\s+/).filter(Boolean);
+  if (toks.length < 2) return false;
+  let hits = 0;
+  for (const t of toks) if (FOREIGN_WORDS.has(t)) hits++;
+  const accents = /[¿¡ñãõçáéíóúâêô]/i.test(q);
+  return hits >= 2 || (hits >= 1 && accents && hits / toks.length >= 0.2);
+}
+const TRANSLATE_PROMPT = `Translate the user's message into plain English. The message is a riddle or question about the Roblox game "Steal a Brainrot" and may be in Spanish or Portuguese, with slang or typos.
+Keep brainrot names, player names and numbers unchanged. Turn emoji into the words they stand for when they carry meaning. Output ONLY the English text, nothing else.`;
+async function translateToEnglish(question, slots) {
+  for (const slot of orderedSlots(slots)) {
+    try {
+      const resp = await fetch(geminiUrl(GEMINI_MODEL_MAIN, slot.key), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: TRANSLATE_PROMPT }] },
+          contents: [{ role: "user", parts: [{ text: question }] }],
+          generationConfig: { temperature: 0, maxOutputTokens: 200 },
+        }),
+      });
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const out = (data?.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("").trim().replace(/^["“]|["”]$/g, "");
+      console.log(`[TRANSLATE] "${question.slice(0, 60)}" -> "${out.slice(0, 80)}"`);
+      if (out && out.length < 400) return out;
+    } catch (e) { console.error(`[TRANSLATE] ${e}`); }
+  }
+  return null;
+}
+
 async function resolvePart(db, text, memIdx, cheap) {
   const q = text.toLowerCase().trim();
   const nq = normalizeQ(text);
@@ -421,6 +562,10 @@ async function resolvePart(db, text, memIdx, cheap) {
     if (m) return { answers: [m], via: "temporary-memory", conf: 100 };
   }
   if (db.multi.has(q)) return { answers: db.multi.get(q).slice().reverse(), via: "database", conf: 100 };
+  if (!cheap) {
+    if (REVERSE_RE.test(text)) { const rv = await reverseSolve(db, text, memIdx); if (rv) return rv; }
+    if (SCRAMBLE_RE.test(text)) { const un = unscramble(db, text, false); if (un) return { answers: un, via: "unscramble", conf: 92 }; }
+  }
   const calc = calcExpr(text);
   if (calc) return { answers: calc, via: "calculator", conf: 100 };
   const exc = existExtra(db, text);
@@ -451,7 +596,9 @@ async function resolvePart(db, text, memIdx, cheap) {
   if (cheap) return null;
   const fz = fuzzyScan(db, nq, toks);
   if (fz) return { answers: [fz], via: "database-fuzzy", conf: 80 };
-  return null;
+  const bare = unscramble(db, text, true);
+  if (bare) return { answers: bare, via: "unscramble", conf: 85 };
+  return await reversedQuestion(db, text, memIdx);
 }
 
 // Zusatzantworten wie früher die KI ("echter Name vs. Username"): andere DB-Antworten, die zur Frage passen.
@@ -834,7 +981,8 @@ Use ONLY the knowledge base (KB) below. Never guess or invent answers: every ans
 The question may contain several sub-questions chained together. Output exactly one slot per sub-question, in the same order.
 Each slot has "options": candidate answers from the KB, UPPERCASE exactly as stored, best match first.
 Reasoning rules:
-- Match by meaning, not wording: typos, word order, filler words and different phrasing of the same question are fine.
+- Match by meaning, not wording: typos, word order, filler words, slang and different phrasing of the same question are fine.
+- The question may be in Spanish or Portuguese, or contain emoji (e.g. a money-bag emoji means money or price, a number emoji is that number). Work out the meaning first, then look it up. Answers stay exactly as stored in the KB.
 - Combine clues: if several clues describe one thing, pick the entry that fits ALL of them. A later sub-question may refer to an earlier answer ("it", "that brainrot"): resolve the earlier answer first, then look up the later one with it.
 - You may chain facts from several KB entries, but every step must be stored in the KB. Use no outside knowledge.
 - If clues contradict each other, or two KB entries answer the same question differently, list both as options and give lower p.
@@ -1634,22 +1782,22 @@ function applyLiveLines(text, lines) {
   return out.join("\n");
 }
 async function loadDBLive(env, ctx) {
-  const db = await loadDB(ctx);
+  const base = await loadBaseText(ctx);
   let snap = null, lines = [];
   try { snap = await getExistSnapshot(env); } catch (e) { console.error(`[SNAP] ${e}`); }
   try { lines = await getLiveLines(env); } catch (e) { console.error(`[LIVE] ${e}`); }
   const hasSnap = !!(snap && snap.data);
-  if (!hasSnap && !lines.length) return db;
-  const ver = `${hasSnap ? snap.ts : 0}|${lines.length}|${lines.length ? lines[lines.length - 1].t : 0}|${lines.reduce((a, l) => a + l.v.length, 0)}`;
-  if (db._live && db._live.ver === ver) return db._live.db;
+  const key = `${base.ver}|${hasSnap ? snap.ts : 0}|${lines.length}|${lines.length ? lines[lines.length - 1].t : 0}|${lines.reduce((a, l) => a + l.v.length, 0)}`;
+  if (effCache && effCache.key === key) return effCache.db;
+  let text = base.text;
   try {
-    let text = db.text;
     if (hasSnap) text = applyExistSnapshot(text, snap);
     if (lines.length) text = applyLiveLines(text, lines);
-    const merged = buildDB(text);
-    db._live = { ver, db: merged };
-    return merged;
-  } catch (e) { console.error(`[LIVE] merge failed: ${e}`); return db; }
+  } catch (e) { console.error(`[LIVE] merge failed: ${e}`); text = base.text; }
+  effCache = null;                       // alten Index zuerst freigeben, dann den neuen bauen (hoechstens EINE Datenbank im Speicher)
+  const db = buildDB(text);
+  effCache = { key, db };
+  return db;
 }
 
 // ── Live-Event-Board: der Redeemer schickt das Board (aus dem Spiel gelesen) mit der Frage mit ──
@@ -1875,6 +2023,12 @@ export default {
           }, 200);
         }
       }
+    }
+
+    question = normalizeEmoji(question);
+    if (slots.length && looksForeign(question)) {
+      const tr = await translateToEnglish(question, slots);
+      if (tr) question = tr;
     }
 
     const memories = await getAllMemories(kv, userId);
